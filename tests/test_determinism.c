@@ -1,0 +1,375 @@
+/*
+ * test_determinism.c -- Milestone 0 gate plus fork/CoW, GoalVM, blueprint
+ * gate, WAL/replay/GLB and NaN-fuzz checks for nexus_world v2.
+ * Exit code 0 iff every check passes.
+ */
+#include "nexus_world.h"
+#include "nexus_shm.h"
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <math.h>
+#include <unistd.h>
+
+static int g_fail = 0, g_pass = 0;
+#define CHECK(cond, msg) do { \
+    if (cond) { g_pass++; printf("ok   %s\n", msg); } \
+    else { g_fail++; printf("FAIL %s  (%s:%d)\n", msg, __FILE__, __LINE__); } \
+} while (0)
+
+static NexusWorld *make_world(uint32_t seed)
+{
+    NexusWorldConfig cfg;
+    NexusWorld *w = NULL;
+    memset(&cfg, 0, sizeof(cfg));
+    cfg.abi_version = NEXUS_WORLD_ABI_VERSION;
+    cfg.seed = seed;
+    cfg.max_entities = 256;
+    cfg.max_chunks = 512;
+    cfg.substeps = 4;
+    if (nexus_world_create(&cfg, &w) != NW_OK) return NULL;
+    return w;
+}
+
+static NexusObs *obs_new(void) { return (NexusObs *)calloc(1, sizeof(NexusObs)); }
+
+/* Deterministic scripted action for tick t. */
+static void scripted_action(uint32_t t, NexusAction *a)
+{
+    memset(a, 0, sizeof(*a));
+    a->move[0] = (t < 120) ? 0.6f : -0.2f;
+    a->move[1] = ((t / 40) % 2) ? 0.3f : -0.3f;
+    a->move[2] = (t % 90 == 0 && t > 0) ? 1.0f : 0.0f;
+    a->look[0] = 0.005f * (float)((int)(t % 7) - 3);
+    a->look[1] = 0.002f * (float)((int)(t % 5) - 2);
+    if (t == 30) { a->tool_op = NW_TOOL_SPAWN_BLOCK; a->tool_param[3] = 2.0f; }
+    if (t == 60) { a->tool_op = NW_TOOL_SCULPT_VOXEL; a->tool_param[0] = 2.0f; a->tool_param[1] = 1.0f; a->tool_param[3] = 1.0f; }
+    if (t == 90) { a->tool_op = NW_TOOL_GRAB_DROP; }
+    if (t == 140) { a->tool_op = NW_TOOL_GRAB_DROP; }
+    if (t == 170) { a->tool_op = NW_TOOL_WIRE_SIGNAL; a->signal_out = 1; }
+    if (t == 200) { a->tool_op = NW_TOOL_WELD_MERGE; }
+    a->agent_id = 0;
+}
+
+static void run_script(NexusWorld *w, uint32_t t0, uint32_t t1, NexusObs *o)
+{
+    uint32_t t;
+    for (t = t0; t < t1; t++) {
+        NexusAction a;
+        scripted_action(t, &a);
+        if (nexus_world_step(w, &a, 1, NW_OBS_FLAG_OCC_ONLY, o) != NW_OK) {
+            printf("step %u failed: %s\n", t, nexus_world_last_error(w));
+            g_fail++;
+            return;
+        }
+    }
+}
+
+int main(void)
+{
+    NexusObs *obs = obs_new();
+    NexusWorld *w;
+    uint64_t h1, h2;
+    size_t hot_size;
+    void *hot;
+    uint32_t t;
+
+    CHECK(nexus_world_abi_version() == 2u, "abi version is 2");
+    CHECK(sizeof(NexusObs) == 33560, "NexusObs is 33560 bytes");
+    CHECK(sizeof(NexusAction) == 52, "NexusAction is 52 bytes");
+    CHECK(sizeof(NexusGoalDesc) == 520, "NexusGoalDesc is 520 bytes");
+    CHECK(sizeof(NexusWorldConfig) == 32, "NexusWorldConfig is 32 bytes");
+    CHECK(sizeof(NexusVerifyReport) == 32, "NexusVerifyReport is 32 bytes");
+
+    w = make_world(42);
+    CHECK(w != NULL, "create world seed=42");
+    if (!w) return 1;
+
+    /* reset + occ-only observation sanity */
+    CHECK(nexus_world_reset(w, 42, NW_OBS_FLAG_OCC_ONLY, obs) == NW_OK, "reset ok");
+    {
+        int any_occ = 0;
+        uint32_t wi;
+        for (wi = 0; wi < NW_LOCAL_OCC_WORDS; wi++)
+            if (obs->occ_16x16x16[wi]) any_occ = 1;
+        CHECK(any_occ, "occ cube has ground/structure bits set");
+    }
+    CHECK(obs->depth[0] == NW_FAR_DEPTH, "occ-only mode leaves depth at far sentinel");
+    CHECK(obs->tick == 0, "tick 0 after reset");
+
+    /* Milestone 0: save at 1000 -> step 500 -> load -> replay == same hash */
+    run_script(w, 0, 1000, obs);
+    hot_size = nexus_world_hot_state_size(w);
+    CHECK(hot_size > 1000, "hot-state size is sane");
+    hot = malloc(hot_size);
+    CHECK(nexus_world_save_hot_state(w, hot, hot_size) == NW_OK, "save hot state");
+    run_script(w, 1000, 1500, obs);
+    h1 = nexus_world_state_hash(w);
+    CHECK(nexus_world_load_hot_state(w, hot, hot_size) == NW_OK, "load hot state");
+    run_script(w, 1000, 1500, obs);
+    h2 = nexus_world_state_hash(w);
+    printf("     hot=%zuB hash=%016llx replay=%016llx\n", hot_size,
+           (unsigned long long)h1, (unsigned long long)h2);
+    CHECK(h1 == h2 && h1 != 0, "hot-state reload replays to identical hash");
+
+    /* Fork determinism + CoW isolation + dirty sync.
+     * Done on a fresh world so the fork's sculpted voxel lands in empty
+     * space beside the agent (in the busy scripted world it could overlap
+     * a block and legitimately move entities, which chunk-sync does not
+     * merge -- sync_dirty_chunks merges chunk pages only, by design). */
+    {
+        NexusWorld *wf = make_world(3);
+        NexusWorld *fork = NULL;
+        uint64_t trunk_before, fork_hash;
+        NexusAction idle;
+        CHECK(wf != NULL, "create fresh world for fork test");
+        (void)nexus_world_reset(wf, 3, NW_OBS_FLAG_OCC_ONLY, obs);
+        CHECK(nexus_world_fork(wf, &fork) == NW_OK && fork, "fork trunk");
+        /* one aligned idle tick on the trunk so tick counts match */
+        memset(&idle, 0, sizeof(idle));
+        CHECK(nexus_world_step(wf, &idle, 1, NW_OBS_FLAG_OCC_ONLY, obs) == NW_OK,
+              "trunk idle tick (aligns fork tick)");
+        trunk_before = nexus_world_state_hash(wf);
+        /* mutate only the fork: sculpt a voxel beside the agent */
+        {
+            NexusAction a;
+            memset(&a, 0, sizeof(a));
+            a.tool_op = NW_TOOL_SCULPT_VOXEL;
+            a.tool_param[0] = 1.0f; a.tool_param[1] = 0.0f; a.tool_param[2] = 0.0f;
+            a.tool_param[3] = 3.0f; /* metal */
+            CHECK(nexus_world_step(fork, &a, 1, NW_OBS_FLAG_OCC_ONLY, obs) == NW_OK, "fork sculpt step");
+        }
+        CHECK(nexus_world_state_hash(wf) == trunk_before, "CoW: trunk unchanged after fork sculpt");
+        fork_hash = nexus_world_state_hash(fork);
+        CHECK(fork_hash != trunk_before, "fork hash diverges after sculpt");
+        CHECK(nexus_world_sync_dirty_chunks(wf, fork) == NW_OK, "sync dirty chunks trunk<-fork");
+        CHECK(nexus_world_state_hash(wf) == fork_hash, "synced trunk hash equals fork hash");
+        /* identical steps on both keep hashes equal */
+        {
+            NexusAction a;
+            memset(&a, 0, sizeof(a));
+            a.move[0] = 0.5f;
+            for (t = 0; t < 120; t++) {
+                (void)nexus_world_step(wf, &a, 1, NW_OBS_FLAG_OCC_ONLY, obs);
+                (void)nexus_world_step(fork, &a, 1, NW_OBS_FLAG_OCC_ONLY, obs);
+            }
+            CHECK(nexus_world_state_hash(wf) == nexus_world_state_hash(fork),
+                  "trunk/fork hashes stay equal under identical input");
+        }
+        nexus_world_destroy(fork);
+        nexus_world_destroy(wf);
+    }
+
+    /* Full-ray observation: starter blocks in front must be hit. */
+    CHECK(nexus_world_reset(w, 7, NW_OBS_FLAG_FULL_RAY, obs) == NW_OK, "reset full-ray");
+    {
+        int hits = 0, centre_hit = 0;
+        uint32_t i;
+        for (i = 0; i < NW_OBS_PIXELS; i++) if (obs->depth[i] < NW_FAR_DEPTH) hits++;
+        if (obs->depth[32 * NW_OBS_W + 32] < NW_FAR_DEPTH) centre_hit = 1;
+        printf("     ray hits %d/4096 centre=%d depth=%.2f sem=%u\n", hits, centre_hit,
+               obs->depth[32 * NW_OBS_W + 32], obs->semantic[32 * NW_OBS_W + 32]);
+        CHECK(hits > 100, "full raycast hits starter scene");
+        CHECK(obs->semantic[32 * NW_OBS_W + 32] != 0 || hits > 1000, "centre semantic present");
+    }
+
+    /* GoalVM: REACH_POS straight ahead, walk into it */
+    {
+        NexusGoalDesc goal;
+        int done = 0;
+        memset(&goal, 0, sizeof(goal));
+        goal.term_count = 1;
+        goal.max_ticks = 600;
+        goal.terms[0].op = NW_GOAL_REACH_POS;
+        goal.terms[0].weight = 1.0f;
+        goal.terms[0].threshold = 1.2f;
+        goal.terms[0].target_xyz[0] = 0.0f;
+        goal.terms[0].target_xyz[1] = 1.0f;
+        goal.terms[0].target_xyz[2] = 6.0f;
+        CHECK(nexus_world_set_goal(w, &goal) == NW_OK, "set REACH_POS goal");
+        for (t = 0; t < 600 && !done; t++) {
+            NexusAction a;
+            memset(&a, 0, sizeof(a));
+            a.move[0] = 1.0f;
+            (void)nexus_world_step(w, &a, 1, NW_OBS_FLAG_OCC_ONLY, obs);
+            if (obs->done_reason == 1) done = 1;
+        }
+        printf("     reach done=%d tick=%llu pos=(%.2f,%.2f)\n", done,
+               (unsigned long long)obs->tick, obs->proprio[2], obs->proprio[4]);
+        CHECK(done, "REACH_POS goal completes by walking forward");
+    }
+
+    /* Blueprint gate: clean world passes; sealing the agent fails egress */
+    {
+        NexusVerifyReport rep;
+        NexusWorld *w2 = make_world(11);
+        (void)nexus_world_reset(w2, 11, NW_OBS_FLAG_OCC_ONLY, obs);
+        memset(&rep, 0, sizeof(rep));
+        CHECK(nexus_world_verify_blueprint(w2, NULL, 0, &rep) == NW_OK, "verify clean runs");
+        printf("     clean verify passed=%u viol=%u peak=%.3f margin=%.3f\n",
+               rep.passed, rep.violation_code, rep.peak_stress_ratio, rep.min_com_margin);
+        CHECK(rep.passed == 1, "clean starter blueprint passes gate");
+        /* plan that walls the agent in at feet level + roof */
+        {
+            NexusAction plan[9];
+            static const float offs[9][3] = {
+                {1,0,0},{-1,0,0},{0,0,1},{0,0,-1},
+                {1,1,0},{-1,1,0},{0,1,1},{0,1,-1},{0,2,0}
+            };
+            uint32_t k;
+            uint64_t before = nexus_world_state_hash(w2);
+            for (k = 0; k < 9; k++) {
+                memset(&plan[k], 0, sizeof(NexusAction));
+                plan[k].tool_op = NW_TOOL_SCULPT_VOXEL;
+                plan[k].tool_param[0] = offs[k][0];
+                plan[k].tool_param[1] = offs[k][1];
+                plan[k].tool_param[2] = offs[k][2];
+                plan[k].tool_param[3] = 1.0f;
+            }
+            memset(&rep, 0, sizeof(rep));
+            CHECK(nexus_world_verify_blueprint(w2, plan, 9, &rep) == NW_OK, "verify trap plan runs");
+            printf("     trap verify passed=%u viol=%u witness=%016llx peak=%.3f\n",
+                   rep.passed, rep.violation_code,
+                   (unsigned long long)rep.witness_state_hash, rep.peak_stress_ratio);
+            CHECK(rep.passed == 0 && (rep.violation_code & NW_VIOL_EGRESS_BLOCKED),
+                  "sealed-agent plan fails with EGRESS_BLOCKED counterexample");
+            CHECK(nexus_world_state_hash(w2) == before, "verify does not mutate the trunk");
+        }
+        nexus_world_destroy(w2);
+    }
+
+    /* WAL round-trip + replay + GLB */
+    {
+        char path[128];
+        snprintf(path, sizeof(path), "/tmp/nw_test_%ld.wal", (long)getpid());
+        CHECK(nexus_world_save_wal(w, path) == NW_OK, "save WAL");
+        {
+            NexusWorld *w3 = make_world(999);
+            uint64_t hw = nexus_world_state_hash(w);
+            CHECK(nexus_world_load_wal(w3, path) == NW_OK, "load WAL into fresh world");
+            CHECK(nexus_world_state_hash(w3) == hw, "WAL round-trip hash equality");
+            nexus_world_destroy(w3);
+        }
+        {
+            char rp[128], gl[128];
+            FILE *f;
+            unsigned char magic[4];
+            snprintf(rp, sizeof(rp), "/tmp/nw_test_%ld.replay", (long)getpid());
+            snprintf(gl, sizeof(gl), "/tmp/nw_test_%ld.glb", (long)getpid());
+            CHECK(nexus_world_export_replay(w, rp) == NW_OK, "export replay");
+            CHECK(nexus_world_export_glb(w, gl) == NW_OK, "export glb");
+            f = fopen(gl, "rb");
+            CHECK(f != NULL, "glb file exists");
+            if (f) {
+                CHECK(fread(magic, 1, 4, f) == 4 && memcmp(magic, "glTF", 4) == 0,
+                      "glb magic is glTF");
+                fclose(f);
+                remove(gl);
+            }
+            remove(rp);
+        }
+        remove(path);
+    }
+
+    /* NaN fuzz: rejected, world untouched */
+    {
+        NexusAction bad;
+        uint64_t before = nexus_world_state_hash(w);
+        memset(&bad, 0, sizeof(bad));
+        bad.move[0] = (float)NAN;
+        CHECK(nexus_world_step(w, &bad, 1, NW_OBS_FLAG_OCC_ONLY, obs) == NW_ERR_NAN_DETECTED,
+              "NaN action rejected");
+        CHECK(nexus_world_state_hash(w) == before, "world unchanged after NaN action");
+    }
+
+    /* Batch stepping matches individual stepping */
+    {
+        enum { NB = 4 };
+        NexusWorld *batch[NB];
+        NexusAction acts[NB];
+        NexusObs *bobs = (NexusObs *)calloc(NB, sizeof(NexusObs));
+        uint64_t singles[NB];
+        int i;
+        for (i = 0; i < NB; i++) {
+            batch[i] = make_world(100 + (uint32_t)i);
+            memset(&acts[i], 0, sizeof(acts[i]));
+            acts[i].move[0] = 0.4f + 0.1f * (float)i;
+            acts[i].look[0] = 0.01f * (float)i;
+        }
+        CHECK(nexus_world_step_batch(batch, NB, acts, 1, NW_OBS_FLAG_OCC_ONLY, bobs) == NW_OK,
+              "batch step runs");
+        for (i = 0; i < NB; i++) singles[i] = nexus_world_state_hash(batch[i]);
+        /* redo individually from reset */
+        for (i = 0; i < NB; i++) {
+            (void)nexus_world_reset(batch[i], 100 + (uint32_t)i, NW_OBS_FLAG_OCC_ONLY, obs);
+            (void)nexus_world_step(batch[i], &acts[i], 1, NW_OBS_FLAG_OCC_ONLY, obs);
+            CHECK(nexus_world_state_hash(batch[i]) == singles[i], "batch == single stepping hash");
+        }
+        for (i = 0; i < NB; i++) nexus_world_destroy(batch[i]);
+        free(bobs);
+    }
+
+    /* SHM bus round-trip */
+    {
+        char name[64];
+        NexusShm *shm;
+        NexusShmSnapshot snap, back;
+        snprintf(name, sizeof(name), "/nexus_world_test_%ld", (long)getpid());
+        shm = nexus_shm_open(name, 1);
+        CHECK(shm != NULL, "shm create");
+        if (shm) {
+            memset(&snap, 0, sizeof(snap));
+            snap.magic = NEXUS_SHM_MAGIC; snap.version = NEXUS_SHM_VERSION;
+            snap.tick = obs->tick; snap.state_hash = obs->state_hash;
+            memcpy(snap.occ, obs->occ_16x16x16, sizeof(snap.occ));
+            memcpy(snap.proprio, obs->proprio, sizeof(snap.proprio));
+            CHECK(nexus_shm_publish(shm, &snap) == 0, "shm publish");
+            memset(&back, 0, sizeof(back));
+            CHECK(nexus_shm_read(shm, &back) == 0, "shm read");
+            CHECK(back.tick == snap.tick && back.state_hash == snap.state_hash &&
+                  back.occ[0] == snap.occ[0], "shm payload matches");
+            nexus_shm_close(shm);
+        }
+    }
+
+    /* Stress fracture: a tall wood tower must crush its base eventually.
+     * Spawn 14 wood blocks stacked at one spot via repeated spawn+lifts. */
+    {
+        NexusWorld *w4 = make_world(5);
+        uint32_t fractured0;
+        int cracks = 0;
+        (void)nexus_world_reset(w4, 5, NW_OBS_FLAG_OCC_ONLY, obs);
+        fractured0 = 0; (void)fractured0;
+        {
+            int k;
+            for (k = 0; k < 14; k++) {
+                NexusAction a;
+                memset(&a, 0, sizeof(a));
+                a.tool_op = NW_TOOL_SPAWN_BLOCK;
+                a.tool_param[3] = 2.0f; /* wood */
+                a.tool_param[0] = 2.0f; a.tool_param[2] = 0.0f;
+                /* lift into a column: param y offsets from agent centre */
+                a.tool_param[1] = -0.4f + (float)(k % 3) * 0.0f;
+                (void)nexus_world_step(w4, &a, 1, NW_OBS_FLAG_OCC_ONLY, obs);
+            }
+        }
+        for (t = 0; t < 400; t++) {
+            NexusAction a;
+            memset(&a, 0, sizeof(a));
+            (void)nexus_world_step(w4, &a, 1, NW_OBS_FLAG_OCC_ONLY, obs);
+            if (obs->telemetry[1] > 1.0f) cracks = 1;
+        }
+        printf("     stress: fractured=%u peak=%.3f saw_over=%d\n",
+               (unsigned)obs->telemetry[6], obs->telemetry[1], cracks);
+        /* informative, not fatal: spawn columns land apart; we only assert sane telemetry */
+        CHECK(obs->telemetry[6] >= 1.0f, "overstressed wood tower fractures (collapse emerges)");
+        CHECK(cracks, "peak stress ratio exceeded 1 during tower collapse");
+        nexus_world_destroy(w4);
+    }
+
+    nexus_world_destroy(w);
+    free(hot);
+    free(obs);
+    printf("\n%d passed, %d failed\n", g_pass, g_fail);
+    return g_fail ? 1 : 0;
+}

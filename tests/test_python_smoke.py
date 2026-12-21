@@ -1,0 +1,173 @@
+"""Python smoke test for nexus_world bindings.
+
+Run after building the C library:
+    make            (or cmake --build build)
+    python3 tests/test_python_smoke.py
+
+Exits non-zero on any failure. Requires numpy.
+"""
+import os
+import struct
+import sys
+import tempfile
+
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "python"))
+
+import numpy as np
+import nexus_env as ne
+from nexus_env import NexusWorld, NexusBatchEnv, make_goal, occ_to_cube
+
+FAILS = []
+
+
+def check(cond, msg):
+    print(("ok   " if cond else "FAIL ") + msg)
+    if not cond:
+        FAILS.append(msg)
+
+
+def main():
+    # occ bit ordering: bit 0 -> cube[0,0,0], bit 1 -> cube[1,0,0]
+    words = np.zeros(64, dtype=np.uint64)
+    words[0] = 0b11
+    cube = occ_to_cube(words)
+    check(cube.shape == (16, 16, 16) and cube[0, 0, 0] and cube[1, 0, 0]
+          and not cube[2, 0, 0], "occ bit order maps to cube[x,y,z]")
+
+    with NexusWorld(seed=42) as w:
+        obs = w.reset(42)
+        check(obs["occ"].shape == (64,), "occ words shape")
+        check(np.any(obs["occ"] != 0), "occ has ground bits after reset")
+        check(obs["depth"][0, 0] == ne.NW_FAR_DEPTH, "occ-only depth sentinel")
+
+        # determinism via hot state: save at t=200, run to 400, reload, replay
+        for t in range(200):
+            obs = w.step([0.5, 0.0, 0.0, 0.0, 0.0, 0, 0, 0, 0])
+        blob = w.hot_state()
+        for t in range(200):
+            obs = w.step([0.5, 0.0, 0.0, 0.0, 0.0, 0, 0, 0, 0])
+        h1 = w.state_hash()
+        w.load_hot_state(blob)
+        for t in range(200):
+            obs = w.step([0.5, 0.0, 0.0, 0.0, 0.0, 0, 0, 0, 0])
+        check(w.state_hash() == h1, "python hot-state replay hash equality")
+
+        # fork isolation + sync
+        fork = w.fork()
+        h_trunk = w.state_hash()
+        fork.step(tool_op=ne.TOOL_SCULPT_VOXEL,
+                  vec=[0, 0, 0, 0, 0, 1, 0, 0, ne.MAT_METAL])
+        check(w.state_hash() == h_trunk, "fork sculpt does not touch trunk (CoW)")
+        fork.close()
+
+        # goal
+        w.reset(7)
+        w.set_goal(make_goal([{
+            "op": ne.GOAL_REACH_POS, "weight": 1.0, "threshold": 1.2,
+            "target_xyz": (0.0, 1.0, 6.0)}], max_ticks=600))
+        done = False
+        for _ in range(600):
+            o = w.step([1.0, 0, 0, 0, 0, 0, 0, 0, 0])
+            if o["done_reason"] == 1:
+                done = True
+                break
+        check(done, "REACH_POS via python completes")
+
+        # blueprint gate: clean passes, sealed agent fails with EGRESS
+        w.reset(11)
+        rep = w.verify_blueprint([])
+        check(rep.passed, f"clean blueprint passes gate ({rep.violations})")
+        plan = []
+        for off in [(1,0,0),(-1,0,0),(0,0,1),(0,0,-1),
+                    (1,1,0),(-1,1,0),(0,1,1),(0,1,-1),(0,2,0)]:
+            plan.append(ne.make_action(
+                tool_op=ne.TOOL_SCULPT_VOXEL,
+                tool_param=(off[0], off[1], off[2], float(ne.MAT_STONE))))
+        rep = w.verify_blueprint(plan)
+        check(not rep.passed and "EGRESS_BLOCKED" in rep.violations,
+              f"sealed plan fails EGRESS_BLOCKED ({rep.violations})")
+
+        # netron bridge
+        from netron_bridge import BlueprintGate
+        gate = BlueprintGate(w)
+        out = gate.verify([])
+        check(out["passed"] and out["satisfied"],
+              "netron bridge clean plan satisfies constraints")
+        out2 = gate.verify(plan)
+        hint = gate.repair_hint(out2)
+        check(not out2["passed"] and hint is not None
+              and "EGRESS_BLOCKED" in hint["broken_invariants"],
+              "netron bridge emits CEGIS counterexample for sealed plan")
+
+        # glb parse
+        with tempfile.TemporaryDirectory() as td:
+            glb = os.path.join(td, "w.glb")
+            w.export_glb(glb)
+            data = open(glb, "rb").read()
+            magic, ver, total = struct.unpack_from("<4sII", data, 0)
+            check(magic == b"glTF" and ver == 2 and total == len(data),
+                  "glb header sane")
+            jlen, jtype = struct.unpack_from("<I4s", data, 12)
+            js = data[20:20 + jlen].decode("utf-8").strip()
+            import json
+            doc = json.loads(js)
+            check(doc["asset"]["version"] == "2.0" and "meshes" in doc,
+                  "glb JSON chunk parses with mesh")
+
+            wal = os.path.join(td, "w.wal")
+            w.save_wal(wal)
+            with NexusWorld(seed=999) as w2:
+                w2.load_wal(wal)
+                check(w2.state_hash() == w.state_hash(), "WAL round-trip hash")
+
+    # batch env: one C call, hashes match singles
+    with NexusBatchEnv(4, seed=100) as env:
+        env.reset()
+        acts = np.zeros((4, 11), dtype=np.float32)
+        acts[:, 0] = 0.5
+        out = env.step_batch(acts)
+        check(out["occ"].shape == (4, 64) and out["proprio"].shape == (4, 48),
+              "batch obs shapes")
+        batch_hashes = [int(x) for x in out["state_hash"]]
+    singles = []
+    for i in range(4):
+        with NexusWorld(seed=100 + i) as wx:
+            wx.reset(100 + i)
+            wx.step([0.5, 0, 0, 0, 0, 0, 0, 0, 0])
+            singles.append(wx.state_hash())
+    check(batch_hashes == singles, "batch hashes match single-stepped worlds")
+
+    # world model (numpy path)
+    import world_model as wm
+    with NexusWorld(seed=5) as w:
+        w.reset(5)
+        data = wm.collect_rollouts(w, 300, seed=1)
+        check(data["feats"].shape == (300, wm.FEATURE_DIM), "world-model features")
+        model = wm.NumpyLatentPredictor()
+        mse = model.fit(data["feats"], data["actions"], data["targets"])
+        pred = model.predict(data["feats"][:5], data["actions"][:5])
+        check(pred.shape == (5, 22) and np.isfinite(mse), "ridge world model fits/predicts")
+        s = model.surprise(data["feats"][:3], data["actions"][:3], data["targets"][:3])
+        check(np.all(np.isfinite(s)), "surprise hook finite")
+
+    # MCP adapter
+    from mcp_adapter import NexusMcpAdapter
+    with NexusWorld(seed=3) as w:
+        ad = NexusMcpAdapter(trunk=w, seed=3)
+        st = ad.call_tool("trunk_status")
+        check(st["ok"] and "state_hash" in st["result"], "mcp trunk_status")
+        dream = ad.call_tool("fork_dream", {"plan": [{"vec": [0.5, 0, 0, 0, 0, 0, 0, 0, 0]}] * 10})
+        check(dream["ok"] and dream["result"]["steps"] == 10, "mcp fork_dream runs in fork")
+        ver = ad.call_tool("verify_blueprint", {"plan": []})
+        check(ver["ok"] and ver["result"]["passed"], "mcp verify_blueprint passes clean")
+
+    print()
+    if FAILS:
+        print(f"{len(FAILS)} FAILURES")
+        return 1
+    print("all python smoke checks passed")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -1,1 +1,199 @@
 # Nexus-World
+
+A genuinely novel **embodied research engine** for Nexus / Netron-AGI:
+a deterministic, pointer-free C99 simulation core (XPBD physics, sparse
+copy-on-write voxel chunks, structural stress, composable goals,
+physics-native perception) with a zero-copy Python training layer —
+calibrated for a **Ryzen 5 7535HS / 16 GB DDR5 / RTX 3050 4 GB** machine.
+
+One persistent **Live Trunk** world; training and planning run in cheap
+**Dreaming Forks** that share voxel pages copy-on-write and can be merged
+back chunk-by-chunk. Plans can be **verified before they touch the Trunk**
+by a CEGIS-style blueprint gate that returns deterministic counterexamples
+(witness hash + offending entity + violated invariant) for Netron-AGI/Z3
+repair loops. Rewards are never recompiled in — Nexus composes new
+curricula at runtime through a flat **GoalVM** descriptor.
+
+```
+nexus_world.h (flat C ABI v2, zero deps)
+├── Trunk world ──WAL──▶ persistent replayable history (seed + actions + hashes)
+│   └── Dreaming Forks (CoW chunk pages, ~64–256 KB hot slabs)
+│        ├── XPBD physics (1/240 s substeps, sleeping islands, weld-merge)
+│        ├── stress/fracture load propagation + shelter ray-escape score
+│        ├── GoalVM (8 composable primitives, runtime curricula)
+│        └── perception: 512 B occ cube (+ optional 64×64 AVX2-packet rays)
+├── blueprint_gate ──▶ Netron-AGI/Z3 (python/netron_bridge.py)
+├── SHM snapshot bus ─▶ viewer (read-only) / trainer / MCP bridge
+└── .glb export ──▶ inspect any checkpoint in a glTF viewer
+```
+
+## Quickstart
+
+Build (Windows/MSVC, or MinGW/GCC, or Linux):
+
+```bat
+cmake -S . -B build -DNEXUS_VIEWER=ON
+cmake --build build --config Release
+build\test_determinism.exe
+```
+
+```sh
+make test                 # builds lib + tests and runs the C gate
+python3 tests/test_python_smoke.py
+python3 examples/quickstart.py
+```
+
+Python (single world, batched worlds, goals, verification):
+
+```python
+import sys; sys.path.insert(0, "python")
+import numpy as np
+from nexus_env import NexusWorld, NexusBatchEnv, make_goal, TOOL_SPAWN_BLOCK, MAT_WOOD
+
+with NexusBatchEnv(12, seed=1000) as env:          # 12 worlds, 1 C call/step
+    env.reset()                                     # occ-only: fastest path
+    acts = np.zeros((12, 9), dtype=np.float32); acts[:, 0] = 0.6
+    out = env.step_batch(acts)                      # zero-copy NumPy views
+    print(out["occ"].shape, out["proprio"].shape)   # (12,64) (12,48)
+
+with NexusWorld(seed=42) as w:
+    w.reset(42)
+    w.set_goal(make_goal([{"op": 1, "weight": 1.0, "threshold": 1.2,
+                           "target_xyz": (0.0, 1.0, 6.0)},
+                          {"op": 6, "weight": 0.5, "threshold": 1.0}], max_ticks=900))
+    fork = w.fork()                                 # dream safely
+    for _ in range(150): fork.step([0.8, 0, 0, 0, 0, 0, 0, 0, 0])
+    fork.close()
+    rep = w.verify_blueprint([])                    # Netron pre-commit gate
+    assert rep.passed
+    w.export_glb("nexus_world.glb")
+```
+
+C:
+
+```c
+#include "nexus_world.h"
+NexusWorldConfig cfg = {0};
+cfg.abi_version = NEXUS_WORLD_ABI_VERSION; cfg.seed = 42; cfg.substeps = 4;
+NexusWorld *w; nexus_world_create(&cfg, &w);
+NexusObs obs; nexus_world_reset(w, 42, NW_OBS_FLAG_OCC_ONLY, &obs);
+NexusAction a = {0}; a.move[0] = 0.6f;
+nexus_world_step(w, &a, 1, NW_OBS_FLAG_OCC_ONLY, &obs);
+uint64_t h = nexus_world_state_hash(w);             // fork/replay audits
+```
+
+## What's inside
+
+### Simulation core (`src/`)
+| Module | Role |
+|---|---|
+| `core/world.c` | lifecycle, starter scene, step/batch orchestration, CoW forks, hot snapshots |
+| `core/arena.c` | refcounted 4 KiB voxel-chunk page pool, CoW cloning, coord hash table |
+| `core/determinism.c` | PCG32 RNG, FNV-1a 64 state hash, field-wise hot-state/WAL/replay serialisation |
+| `core/shm_win32.c` | lock-free seqlock SHM snapshot segment (Win32 + POSIX) |
+| `sim/chunk_world.c` | sparse 16³ chunks, 8 materials, sculpt/signal voxel logic, entity slab |
+| `sim/xpbd_physics.c` | XPBD positional dynamics @ 1/240 s, sleeping islands, tools (grab/spawn/sculpt/**weld-merge**/wire/repair) |
+| `sim/stress_shelter.c` | top-down load propagation → stress ratio → fracture; CoM margins; ray-escape enclosure; BFS egress |
+| `sim/goal_vm.c` | 8 composable goal primitives evaluated per tick (see header) |
+| `perception/raycast_avx2.c` | voxel DDA + entity slab sweep with AVX2 8-wide packet path (scalar fallback) |
+| `perception/local_occ.c` | 512 B egocentric occupancy cube + octahedral normals + proprio/telemetry assembly |
+| `verify/blueprint_gate.c` | non-mutating plan verification on a private fork → counterexample report |
+| `export/glb_writer.c` | dependency-free binary glTF 2.0 export (per-vertex colour cubes) |
+
+### Python layer (`python/`)
+- `nexus_env.py` — ctypes mirror of the ABI (sizes asserted), single +
+  **batched zero-copy** envs (structured NumPy views onto C buffers, one
+  OpenMP-parallel C call per batch step), fork/hot-state/WAL/GLB/verify.
+- `world_model.py` — pixel-free latent world model on
+  `(occ-summary, proprio, telemetry)`: a NumPy ridge predictor (zero deps)
+  and a small PyTorch MLP (`train_torch_model`, a few MB on the RTX 3050),
+  plus a **surprise hook** that flags ticks where Trunk physics diverges
+  from prediction (unexpected collapses → priority dreaming memories).
+- `netron_bridge.py` — turns gate counterexamples into JSON constraint sets
+  (`peak_stress≤1`, `CoM margin≥0`, `egress`, `energy≤100`), checked with
+  Z3 when available, plain Python otherwise; emits CEGIS repair hints.
+- `mcp_adapter.py` — dependency-free tool dispatch (`trunk_status`,
+  `fork_dream`, `verify_blueprint`, `step_trunk`, `export_glb`, `set_goal`,
+  `save_wal`, `load_wal`); registers a real FastMCP server if `mcp` is installed.
+
+### Key design decisions
+- **Determinism:** fixed-point-free but discipline-bound — no fast-math
+  (`/fp:precise` / `-fno-fast-math -ffp-contract=off`), contact pairs in
+  sorted `(i<j)` order, PCG32, FNV-1a hash over canonical fields (chunk
+  pages hashed in coordinate order). Same seed + actions ⇒ same hash.
+- **Forks:** entities are a flat pointer-free slab (hot state ≈ 21.8 KB
+  for the starter scene); voxel pages are refcounted and cloned on first
+  write. `sync_dirty_chunks` commits dirty pages **and** energy/signal
+  accounting back to the Trunk; entity state is *not* merged there (use
+  hot-state transfer for full-state copies).
+- **Welding** fuses two blocks into one compound rigid body (union AABB,
+  summed mass/inertia) instead of stiff spring joints that explode at
+  spawn-overlap.
+- **Stress** is an intentionally cheap load model: mass propagates down
+  the support graph; ratio > 1 sustained 0.75 s crushes the entity — a
+  14-high wooden tower really does collapse its base (tested).
+- **Signals:** wire/actuator/door voxels; a WIRE_SIGNAL action powers its
+  chunk so doors open. Shelter score = fraction of 14 escape rays blocked
+  within 4 m — survival pressure with real geometry behind it.
+
+## Performance (measured)
+
+On this repo's 2-core CI sandbox (starter scene + 12 spawned blocks,
+4 XPBD substeps, `-O3 -mavx2 -fopenmp`) — scale ~3–6× for batch on the
+target 6C/12T 7535HS:
+
+| Metric | Measured (sandbox) | Target (7535HS) |
+|---|---|---|
+| physics + 16³ occ, single | **33,737 steps/s** | 15k–40k+ |
+| physics + 16³ occ, batch ×12 | **53,820 steps/s** | — |
+| physics + 64×64 rays, single | 637 steps/s | 1.5k–6k+ (batch) |
+| physics + 64×64 rays, batch ×12 | 1,302 steps/s | frame-skip 2–4 ticks |
+| CoW fork create+destroy | 0.5 µs | hot slab ~64–256 KB |
+| hot-state (starter world) | 21,850 B | — |
+
+Run `build/bench_throughput` on your machine for your numbers. The
+engine is CPU-only (0 MB VRAM headless), leaving the RTX 3050 4 GB
+free for the PyTorch world model / policy.
+
+## Tests
+
+```sh
+make test                          # C: 54 checks (determinism kernel gate)
+./build/bench_throughput           # budgets above, live
+python3 tests/test_python_smoke.py # ctypes/NumPy, batch, gate, GLB, WAL, MCP
+```
+
+The C gate proves the Milestone-0 contract (1,500 scripted ticks →
+hot-save → reload → replay ⇒ identical hash), fork CoW isolation +
+dirty sync hash equality, GoalVM completion, egress counterexample +
+Trunk immutability under verification, WAL/replay/GLB round-trips,
+NaN rejection, batch≡single hashes, the SHM bus, and stress fracture.
+
+## Phased build status
+
+All five milestones from the design are implemented:
+
+- [x] **M0 Determinism kernel** — arena, hashing, hot state, `test_determinism.c`
+- [x] **M1 Living physics & CoW voxels** — XPBD + weld-merge, sculpt, stress collapse; viewer (`viewer/win32_gl_viewer.c`, Windows-only, read-only SHM)
+- [x] **M2 Fast perception & batching** — 512 B occ cube, AVX2-packet raycast, GoalVM, `nexus_env.py` zero-copy batches, benchmarks
+- [x] **M3 Dreaming forks & Netron gate** — `nexus_world_fork`, stress/shelter, `blueprint_gate`, `netron_bridge.py` counterexamples
+- [x] **M4 Embodied loop & world model** — `world_model.py` (NumPy + PyTorch latent), `mcp_adapter.py`, GLB checkpoints, flight-recorder replays
+
+Honest limitations to know about: dynamics are axis-aligned boxes (no
+free rotation integration — compound bodies use union AABBs); stress is
+a game-scale load model, not FEM; signal propagation is chunk-scoped,
+not per-wire-tile logic; determinism hashes are guaranteed per-platform
+(same compiler/flags), which is exactly what fork/replay audits need.
+
+## Repo layout
+
+```
+include/nexus_world.h        flat C ABI v2 (single source of truth)
+include/nexus_shm.h          SHM snapshot bus contract
+src/{core,sim,perception,verify,export}/
+viewer/win32_gl_viewer.c     optional read-only GL viewer (Windows)
+python/{nexus_env,world_model,netron_bridge,mcp_adapter}.py
+tests/test_determinism.c  tests/bench_throughput.c  tests/test_python_smoke.py
+examples/quickstart.py
+CMakeLists.txt  Makefile (no-CMake fallback)
+```

@@ -1,0 +1,11 @@
+build/
+*.o
+*.dll
+*.so
+__pycache__/
+*.pyc
+*.wal
+*.replay
+*.glb
+!tests/*.glb
+.venv/

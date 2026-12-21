@@ -1,0 +1,554 @@
+/*
+ * xpbd_physics.c -- fixed-dt XPBD-style positional dynamics.
+ *
+ * tick dt = 1/60 s split into cfg.substeps (default 4 -> 1/240 s).
+ * Each substep: integrate forces -> predict positions -> sequentially
+ * project contacts (ground plane, voxel AABBs, entity pairs visited in
+ * deterministic (i<j) sorted order) -> derive velocities from positions.
+ * Sleeping islands: supported, near-motionless bodies freeze until a
+ * moving body touches them or their support disappears.
+ */
+#include "../internal.h"
+
+void nw_agent_forward(const NexusWorld *w, float fwd[3])
+{
+    float cp = cosf(w->pitch);
+    fwd[0] = sinf(w->yaw) * cp;
+    fwd[1] = sinf(w->pitch);
+    fwd[2] = cosf(w->yaw) * cp;
+}
+
+static void agent_basis(const NexusWorld *w, float fwd[3], float right[3])
+{
+    fwd[0] = sinf(w->yaw); fwd[1] = 0.0f; fwd[2] = cosf(w->yaw);
+    right[0] = cosf(w->yaw); right[1] = 0.0f; right[2] = -sinf(w->yaw);
+}
+
+float nw_kinetic_energy(const NexusWorld *w)
+{
+    float e = 0.0f;
+    uint32_t i;
+    for (i = 0; i < w->entity_count; i++) {
+        const NwEntity *en = &w->entities[i];
+        float v2 = en->vel[0] * en->vel[0] + en->vel[1] * en->vel[1] + en->vel[2] * en->vel[2];
+        e += 0.5f * en->mass * v2;
+    }
+    return e;
+}
+
+static void hold_point(const NexusWorld *w, float out[3])
+{
+    float fwd[3], right[3];
+    const NwEntity *a = &w->entities[0];
+    agent_basis(w, fwd, right);
+    out[0] = a->pos[0] + fwd[0] * 1.3f;
+    out[1] = a->pos[1] + 0.5f;
+    out[2] = a->pos[2] + fwd[2] * 1.3f;
+}
+
+static int entity_is_held(const NexusWorld *w, const NwEntity *e)
+{
+    return (e->flags & NW_FLAG_HELD) != 0;
+}
+
+/* Push entity e out of solid voxel cells overlapping its AABB.
+ * Returns 1 if a +Y push (support) happened. */
+static int resolve_voxels(NexusWorld *w, NwEntity *e)
+{
+    int supported = 0;
+    int iter, ix, iy, iz;
+    for (iter = 0; iter < 3; iter++) {
+        int32_t x0 = (int32_t)floorf(e->pos[0] - e->half[0]);
+        int32_t x1 = (int32_t)floorf(e->pos[0] + e->half[0] - 1e-4f);
+        int32_t y0 = (int32_t)floorf(e->pos[1] - e->half[1]);
+        int32_t y1 = (int32_t)floorf(e->pos[1] + e->half[1] - 1e-4f);
+        int32_t z0 = (int32_t)floorf(e->pos[2] - e->half[2]);
+        int32_t z1 = (int32_t)floorf(e->pos[2] + e->half[2] - 1e-4f);
+        int any = 0;
+        for (iy = y0; iy <= y1; iy++)
+        for (iz = z0; iz <= z1; iz++)
+        for (ix = x0; ix <= x1; ix++) {
+            float cx, cy, cz, dx, dy, dz, px, py, pz;
+            if (!nw_voxel_solid(w, ix, iy, iz)) continue;
+            cx = (float)ix + 0.5f; cy = (float)iy + 0.5f; cz = (float)iz + 0.5f;
+            dx = e->half[0] + 0.5f - fabsf(e->pos[0] - cx);
+            dy = e->half[1] + 0.5f - fabsf(e->pos[1] - cy);
+            dz = e->half[2] + 0.5f - fabsf(e->pos[2] - cz);
+            if (dx <= 0.0f || dy <= 0.0f || dz <= 0.0f) continue;
+            any = 1;
+            px = dx; py = dy; pz = dz;
+            if (py <= px && py <= pz) {
+                float s = (e->pos[1] >= cy) ? 1.0f : -1.0f;
+                e->pos[1] += s * (py + 1e-4f);
+                if (s > 0.0f) supported = 1;
+            } else if (px <= pz) {
+                float s = (e->pos[0] >= cx) ? 1.0f : -1.0f;
+                e->pos[0] += s * (px + 1e-4f);
+            } else {
+                float s = (e->pos[2] >= cz) ? 1.0f : -1.0f;
+                e->pos[2] += s * (pz + 1e-4f);
+            }
+            if (e->kind == NW_ENTITY_AGENT) w->slip_impulse += py;
+        }
+        if (!any) break;
+    }
+    return supported;
+}
+
+static int resolve_ground(NwEntity *e)
+{
+    if (e->pos[1] - e->half[1] < 0.0f) {
+        e->pos[1] = e->half[1];
+        return 1;
+    }
+    return 0;
+}
+
+static void resolve_pairs(NexusWorld *w)
+{
+    uint32_t i, j;
+    for (i = 0; i < w->entity_count; i++) {
+        for (j = i + 1; j < w->entity_count; j++) {
+            NwEntity *a = &w->entities[i];
+            NwEntity *b = &w->entities[j];
+            float dx, dy, dz, px, py, pz, wa, wb, sum;
+            int axis;
+            if (entity_is_held(w, a) && entity_is_held(w, b)) continue;
+            dx = (a->half[0] + b->half[0]) - fabsf(a->pos[0] - b->pos[0]);
+            dy = (a->half[1] + b->half[1]) - fabsf(a->pos[1] - b->pos[1]);
+            dz = (a->half[2] + b->half[2]) - fabsf(a->pos[2] - b->pos[2]);
+            if (dx <= 0.0f || dy <= 0.0f || dz <= 0.0f) continue;
+            /* wake a sleeper touched by a moving body */
+            if ((a->flags & NW_FLAG_SLEEPING) && (b->flags & NW_FLAG_SLEEPING)) continue;
+            if (a->flags & NW_FLAG_SLEEPING) {
+                float sp = sqrtf(b->vel[0]*b->vel[0] + b->vel[1]*b->vel[1] + b->vel[2]*b->vel[2]);
+                if (sp > 0.25f) a->flags &= ~NW_FLAG_SLEEPING;
+            }
+            if (b->flags & NW_FLAG_SLEEPING) {
+                float sp = sqrtf(a->vel[0]*a->vel[0] + a->vel[1]*a->vel[1] + a->vel[2]*a->vel[2]);
+                if (sp > 0.25f) b->flags &= ~NW_FLAG_SLEEPING;
+            }
+            wa = entity_is_held(w, a) ? 0.0f : a->inv_mass;
+            wb = entity_is_held(w, b) ? 0.0f : b->inv_mass;
+            if (a->flags & NW_FLAG_SLEEPING) wa = 0.0f;
+            if (b->flags & NW_FLAG_SLEEPING) wb = 0.0f;
+            sum = wa + wb;
+            if (sum <= 0.0f) continue;
+            axis = 0; px = dx; py = dy; pz = dz;
+            if (dy <= px && dy <= pz) axis = 1;
+            else if (dz < px && dz < pz) axis = 2;
+            if (axis == 0) {
+                float s = (a->pos[0] >= b->pos[0]) ? 1.0f : -1.0f;
+                a->pos[0] += s * px * (wa / sum);
+                b->pos[0] -= s * px * (wb / sum);
+                if (i == 0) w->slip_impulse += px;
+            } else if (axis == 1) {
+                float s = (a->pos[1] >= b->pos[1]) ? 1.0f : -1.0f;
+                a->pos[1] += s * py * (wa / sum);
+                b->pos[1] -= s * py * (wb / sum);
+                if (i == 0) w->slip_impulse += py;
+            } else {
+                float s = (a->pos[2] >= b->pos[2]) ? 1.0f : -1.0f;
+                a->pos[2] += s * pz * (wa / sum);
+                b->pos[2] -= s * pz * (wb / sum);
+                if (i == 0) w->slip_impulse += pz;
+            }
+        }
+    }
+}
+
+static int check_supported(NexusWorld *w, const NwEntity *e)
+{
+    float bottom = e->pos[1] - e->half[1];
+    uint32_t i;
+    int32_t x, z, x0, x1, z0, z1, yb;
+    if (bottom <= 0.02f) return 1;
+    yb = (int32_t)floorf(bottom - 0.05f);
+    x0 = (int32_t)floorf(e->pos[0] - e->half[0] + 0.01f);
+    x1 = (int32_t)floorf(e->pos[0] + e->half[0] - 0.01f);
+    z0 = (int32_t)floorf(e->pos[2] - e->half[2] + 0.01f);
+    z1 = (int32_t)floorf(e->pos[2] + e->half[2] - 0.01f);
+    for (z = z0; z <= z1; z++)
+        for (x = x0; x <= x1; x++)
+            if (nw_voxel_solid(w, x, yb, z)) return 1;
+    for (i = 0; i < w->entity_count; i++) {
+        const NwEntity *s = &w->entities[i];
+        float ox, oz;
+        if (s == e || (s->flags & NW_FLAG_HELD)) continue;
+        if (fabsf((s->pos[1] + s->half[1]) - bottom) > 0.08f) continue;
+        ox = (e->half[0] + s->half[0]) - fabsf(e->pos[0] - s->pos[0]);
+        oz = (e->half[2] + s->half[2]) - fabsf(e->pos[2] - s->pos[2]);
+        if (ox > 0.01f && oz > 0.01f) return 1;
+    }
+    return 0;
+}
+
+static void physics_substep(NexusWorld *w, const NexusAction *act, float h)
+{
+    uint32_t i;
+    /* integrate */
+    for (i = 0; i < w->entity_count; i++) {
+        NwEntity *e = &w->entities[i];
+        memcpy(e->prev, e->pos, sizeof(e->pos));
+        if (entity_is_held(w, e)) {
+            hold_point(w, e->pos);
+            e->vel[0] = e->vel[1] = e->vel[2] = 0.0f;
+            continue;
+        }
+        if (e->flags & NW_FLAG_SLEEPING) { e->vel[0] = e->vel[1] = e->vel[2] = 0.0f; continue; }
+        if (i == 0) {
+            float fwd[3], right[3], wishx, wishz, blend;
+            agent_basis(w, fwd, right);
+            wishx = (fwd[0] * act->move[0] + right[0] * act->move[1]) * NW_AGENT_SPEED;
+            wishz = (fwd[2] * act->move[0] + right[2] * act->move[1]) * NW_AGENT_SPEED;
+            blend = 12.0f * h; if (blend > 1.0f) blend = 1.0f;
+            e->vel[0] += (wishx - e->vel[0]) * blend;
+            e->vel[2] += (wishz - e->vel[2]) * blend;
+            if (act->move[2] > 0.5f && e->grounded) {
+                e->vel[1] = 5.5f;
+                e->grounded = 0;
+            }
+            if (!e->grounded) e->vel[1] -= NW_GRAVITY * h;
+            else if (e->vel[1] < 0.0f) e->vel[1] = 0.0f;
+        } else {
+            e->vel[1] -= NW_GRAVITY * h;
+            if (e->vel[1] < -30.0f) e->vel[1] = -30.0f;
+        }
+        e->pos[0] += e->vel[0] * h;
+        e->pos[1] += e->vel[1] * h;
+        e->pos[2] += e->vel[2] * h;
+    }
+    /* solve contacts (3 relaxation sweeps) */
+    {
+        int it;
+        for (it = 0; it < 3; it++) {
+            for (i = 0; i < w->entity_count; i++) {
+                NwEntity *e = &w->entities[i];
+                if (entity_is_held(w, e)) continue;
+                if (e->flags & NW_FLAG_SLEEPING) continue;
+                resolve_ground(e);
+                resolve_voxels(w, e);
+            }
+            resolve_pairs(w);
+        }
+    }
+    /* velocity update from positions (XPBD) + friction / sleeping */
+    for (i = 0; i < w->entity_count; i++) {
+        NwEntity *e = &w->entities[i];
+        float sup;
+        if (entity_is_held(w, e) || (e->flags & NW_FLAG_SLEEPING)) {
+            e->supported = check_supported(w, e);
+            continue;
+        }
+        if (i == 0) {
+            /* agent velocity comes from control; only fix vertical part */
+            float vy = (e->pos[1] - e->prev[1]) / h;
+            float g = resolve_ground(e);
+            sup = (float)(g || check_supported(w, e));
+            e->grounded = sup > 0.5f ? 1u : 0u;
+            if (e->grounded && vy < 0.0f) {
+                e->vel[1] = 0.0f;
+            } else {
+                e->vel[1] = vy;
+                if (e->vel[1] < -30.0f) e->vel[1] = -30.0f;
+            }
+            e->supported = e->grounded;
+            continue;
+        }
+        e->vel[0] = (e->pos[0] - e->prev[0]) / h;
+        e->vel[1] = (e->pos[1] - e->prev[1]) / h;
+        e->vel[2] = (e->pos[2] - e->prev[2]) / h;
+        sup = check_supported(w, e) ? 1.0f : 0.0f;
+        e->supported = sup > 0.5f ? 1u : 0u;
+        e->grounded = e->supported;
+        if (e->supported) {
+            float damp = 1.0f - 10.0f * h;
+            if (damp < 0.0f) damp = 0.0f;
+            e->vel[0] *= damp; e->vel[2] *= damp;
+            if (e->vel[1] < 0.0f) e->vel[1] = 0.0f;
+            /* sleeping island entry */
+            {
+                float sp2 = e->vel[0]*e->vel[0] + e->vel[2]*e->vel[2];
+                if (sp2 < 0.0025f && fabsf(e->vel[1]) < 0.05f) {
+                    if (++e->sleep_ticks >= 20u) {
+                        e->flags |= NW_FLAG_SLEEPING;
+                        e->vel[0] = e->vel[1] = e->vel[2] = 0.0f;
+                    }
+                } else e->sleep_ticks = 0;
+            }
+        } else {
+            e->sleep_ticks = 0;
+        }
+    }
+}
+
+void nw_physics_tick(NexusWorld *w, const NexusAction *act, float dt)
+{
+    static const NexusAction kIdle; /* zeroed */
+    uint32_t subs = w->cfg.substeps ? w->cfg.substeps : 4;
+    uint32_t s;
+    float h = dt / (float)subs;
+    float ke0;
+    if (!act) act = &kIdle;
+    w->slip_impulse = 0.0f;
+    w->signal_current = act->signal_out ? (float)act->signal_out : 0.0f;
+    if (w->signal_sticky > 0.0f && act->tool_op == NW_TOOL_WIRE_SIGNAL)
+        w->signal_current = w->signal_sticky;
+    ke0 = nw_kinetic_energy(w);
+    for (s = 0; s < subs; s++)
+        physics_substep(w, act, h);
+    /* held body follows the agent exactly at tick end too */
+    {
+        uint32_t i;
+        for (i = 1; i < w->entity_count; i++)
+            if (w->entities[i].flags & NW_FLAG_HELD) {
+                hold_point(w, w->entities[i].pos);
+                memcpy(w->entities[i].prev, w->entities[i].pos, sizeof(w->entities[i].pos));
+            }
+    }
+    /* waking: support removal wakes sleepers (checked in stress pass via
+     * supported flag refresh) */
+    {
+        uint32_t i;
+        for (i = 1; i < w->entity_count; i++) {
+            NwEntity *e = &w->entities[i];
+            if ((e->flags & NW_FLAG_SLEEPING) && !check_supported(w, e))
+                e->flags &= ~NW_FLAG_SLEEPING;
+        }
+    }
+    nw_update_stress(w);
+    (void)nw_compute_enclosure(w);
+    w->delta_energy = nw_kinetic_energy(w) - ke0;
+}
+
+/* ---------------------------------------------------------------- tools */
+static float dist3(const float a[3], const float b[3])
+{
+    float dx = a[0]-b[0], dy = a[1]-b[1], dz = a[2]-b[2];
+    return sqrtf(dx*dx + dy*dy + dz*dz);
+}
+
+static int32_t nearest_entity(const NexusWorld *w, const float from[3], float maxd, int exclude_agent)
+{
+    int32_t best = -1;
+    float bd = maxd;
+    uint32_t i;
+    for (i = exclude_agent ? 1u : 0u; i < w->entity_count; i++) {
+        float d = dist3(from, w->entities[i].pos);
+        (void)w;
+        if (d < bd) { bd = d; best = (int32_t)i; }
+    }
+    return best;
+}
+
+static int aabb_free(const NexusWorld *w, const float pos[3], const float half[3])
+{
+    uint32_t i;
+    int32_t ix, iy, iz;
+    if (pos[1] - half[1] < -0.01f) return 0;
+    for (i = 0; i < w->entity_count; i++) {
+        const NwEntity *e = &w->entities[i];
+        if (fabsf(e->pos[0]-pos[0]) < e->half[0]+half[0]-1e-3f &&
+            fabsf(e->pos[1]-pos[1]) < e->half[1]+half[1]-1e-3f &&
+            fabsf(e->pos[2]-pos[2]) < e->half[2]+half[2]-1e-3f)
+            return 0;
+    }
+    {
+        int32_t x0 = (int32_t)floorf(pos[0]-half[0]), x1 = (int32_t)floorf(pos[0]+half[0]-1e-4f);
+        int32_t y0 = (int32_t)floorf(pos[1]-half[1]), y1 = (int32_t)floorf(pos[1]+half[1]-1e-4f);
+        int32_t z0 = (int32_t)floorf(pos[2]-half[2]), z1 = (int32_t)floorf(pos[2]+half[2]-1e-4f);
+        for (iy = y0; iy <= y1; iy++)
+            for (iz = z0; iz <= z1; iz++)
+                for (ix = x0; ix <= x1; ix++)
+                    if (nw_voxel_solid(w, ix, iy, iz)) return 0;
+    }
+    return 1;
+}
+
+static void tool_grab(NexusWorld *w)
+{
+    uint32_t i;
+    if (w->has_held) {
+        for (i = 1; i < w->entity_count; i++)
+            if (w->entities[i].id == w->held_id) {
+                w->entities[i].flags &= ~NW_FLAG_HELD;
+                w->entities[i].flags &= ~NW_FLAG_SLEEPING;
+            }
+        w->has_held = 0; w->held_id = 0;
+        return;
+    }
+    {
+        float fwd[3], right[3], probe[3];
+        int32_t idx;
+        agent_basis(w, fwd, right);
+        probe[0] = w->entities[0].pos[0] + fwd[0] * 1.2f;
+        probe[1] = w->entities[0].pos[1] + 0.3f;
+        probe[2] = w->entities[0].pos[2] + fwd[2] * 1.2f;
+        (void)right;
+        idx = nearest_entity(w, probe, 2.5f, 1);
+        if (idx < 0) idx = nearest_entity(w, w->entities[0].pos, 3.5f, 1);
+        if (idx >= 0) {
+            NwEntity *e = &w->entities[idx];
+            e->flags |= NW_FLAG_HELD;
+            e->flags &= ~NW_FLAG_SLEEPING;
+            e->vel[0] = e->vel[1] = e->vel[2] = 0.0f;
+            w->has_held = 1;
+            w->held_id = e->id;
+        }
+    }
+}
+
+static void tool_spawn(NexusWorld *w, const NexusAction *act)
+{
+    float fwd[3], right[3], base[3], half[3] = {0.5f, 0.5f, 0.5f};
+    uint32_t mat = (uint32_t)(act->tool_param[3] + 0.5f);
+    int lift;
+    if (mat == 0) mat = NW_MAT_WOOD;
+    if (mat > NW_MAT_DOOR) mat = NW_MAT_WOOD;
+    agent_basis(w, fwd, right);
+    (void)right;
+    base[0] = w->entities[0].pos[0] + fwd[0] * 2.0f + act->tool_param[0];
+    base[1] = w->entities[0].pos[1] + act->tool_param[1];
+    base[2] = w->entities[0].pos[2] + fwd[2] * 2.0f + act->tool_param[2];
+    if (base[1] == w->entities[0].pos[1]) base[1] = 0.5f; /* rest on ground plane */
+    for (lift = 0; lift < 8; lift++) {
+        float p[3];
+        p[0] = base[0]; p[1] = base[1] + (float)lift * 1.02f; p[2] = base[2];
+        if (aabb_free(w, p, half)) {
+            (void)nw_spawn_entity(w, NW_ENTITY_BLOCK, mat, p, half);
+            w->energy_used += 3.0f;
+            return;
+        }
+    }
+}
+
+static void tool_sculpt(NexusWorld *w, const NexusAction *act)
+{
+    float fwd[3], right[3];
+    int32_t tx, ty, tz;
+    uint32_t mat;
+    agent_basis(w, fwd, right);
+    (void)right;
+    if (act->tool_param[0] != 0.0f || act->tool_param[1] != 0.0f || act->tool_param[2] != 0.0f) {
+        tx = (int32_t)floorf(w->entities[0].pos[0] + act->tool_param[0]);
+        ty = (int32_t)floorf(w->entities[0].pos[1] - w->entities[0].half[1] + act->tool_param[1]);
+        tz = (int32_t)floorf(w->entities[0].pos[2] + act->tool_param[2]);
+        /* tool_param is an offset from the agent's feet cell */
+        ty = (int32_t)floorf(w->entities[0].pos[1] - w->entities[0].half[1]) + (int32_t)(act->tool_param[1] + (act->tool_param[1] >= 0 ? 0.5f : -0.5f));
+    } else {
+        tx = (int32_t)floorf(w->entities[0].pos[0] + fwd[0] * 3.0f);
+        ty = (int32_t)floorf(w->entities[0].pos[1] - w->entities[0].half[1] + 1.0f);
+        tz = (int32_t)floorf(w->entities[0].pos[2] + fwd[2] * 3.0f);
+    }
+    mat = (uint32_t)(act->tool_param[3] + 0.5f);
+    if (mat > NW_MAT_DOOR) mat = NW_MAT_WOOD;
+    if (nw_voxel_set(w, tx, ty, tz, mat)) w->energy_used += 1.0f;
+}
+
+static void tool_weld(NexusWorld *w)
+{
+    int32_t ia = nearest_entity(w, w->entities[0].pos, 3.5f, 1);
+    int32_t ib = -1;
+    uint32_t k;
+    float bd = 1e30f;
+    NwEntity *a, *b;
+    float mn[3], mx[3];
+    int d;
+    if (ia < 0) return;
+    a = &w->entities[ia];
+    for (k = 1; k < w->entity_count; k++) {
+        float dd;
+        if ((int32_t)k == ia) continue;
+        dd = dist3(a->pos, w->entities[k].pos);
+        if (dd < bd) { bd = dd; ib = (int32_t)k; }
+    }
+    if (ib < 0) return;
+    b = &w->entities[ib];
+    /* must be near-touching (expanded AABBs within 0.75 m centre gap) */
+    if (bd > (a->half[0]+b->half[0]+a->half[1]+b->half[1]+a->half[2]+b->half[2]) * 0.5f + 1.0f)
+        return;
+    for (d = 0; d < 3; d++) {
+        float amin = a->pos[d] - a->half[d], amax = a->pos[d] + a->half[d];
+        float bmin = b->pos[d] - b->half[d], bmax = b->pos[d] + b->half[d];
+        mn[d] = amin < bmin ? amin : bmin;
+        mx[d] = amax > bmax ? amax : bmax;
+    }
+    /* compound-body merge: union AABB + summed mass, no stiff springs */
+    a->pos[0] = (mn[0]+mx[0]) * 0.5f;
+    a->pos[1] = (mn[1]+mx[1]) * 0.5f;
+    a->pos[2] = (mn[2]+mx[2]) * 0.5f;
+    a->half[0] = (mx[0]-mn[0]) * 0.5f;
+    a->half[1] = (mx[1]-mn[1]) * 0.5f;
+    a->half[2] = (mx[2]-mn[2]) * 0.5f;
+    if (b->material == NW_MAT_METAL || a->material == NW_MAT_METAL) a->material = NW_MAT_METAL;
+    a->kind = NW_ENTITY_COMPOUND;
+    a->flags |= NW_FLAG_WELDED;
+    a->flags &= ~NW_FLAG_SLEEPING;
+    /* refresh mass with heavier material if partner was denser */
+    nw_refresh_mass(a);
+    memcpy(a->prev, a->pos, sizeof(a->pos));
+    nw_remove_entity_at(w, (uint32_t)ib);
+    /* note: if ib < ia the swap-remove moved `a`; recompute is unnecessary
+     * because we already wrote through the pre-removal pointer only. */
+    w->energy_used += 2.0f;
+}
+
+static void tool_wire(NexusWorld *w, const NexusAction *act)
+{
+    float lvl = act->signal_out ? (float)act->signal_out : 1.0f;
+    int32_t cx, cy, cz;
+    NwChunk *c;
+    w->signal_sticky = lvl;
+    cx = (int32_t)floorf(w->entities[0].pos[0] / 16.0f);
+    cy = (int32_t)floorf(w->entities[0].pos[1] / 16.0f);
+    cz = (int32_t)floorf(w->entities[0].pos[2] / 16.0f);
+    /* floor-division chunk coords for negative positions: adjust */
+    if (w->entities[0].pos[0] < 0.0f && cx * 16 != (int32_t)w->entities[0].pos[0]) { /* scan fallback below */ }
+    c = nw_chunk_find(w, cx, cy, cz);
+    if (!c) {
+        /* brute-force nearest chunk fallback (keeps wiring robust) */
+        float bd = 1e30f;
+        uint32_t i;
+        for (i = 0; i < w->chunk_count; i++) {
+            float cc[3], d;
+            cc[0] = (float)w->chunks[i]->c[0] * 16.0f + 8.0f;
+            cc[1] = (float)w->chunks[i]->c[1] * 16.0f + 8.0f;
+            cc[2] = (float)w->chunks[i]->c[2] * 16.0f + 8.0f;
+            d = dist3(w->entities[0].pos, cc);
+            if (d < bd) { bd = d; c = w->chunks[i]; }
+        }
+        if (bd > 24.0f) c = NULL;
+    }
+    if (c) {
+        NwChunk *wc = nw_chunk_cow(w, c);
+        if (wc) { wc->sig = (uint8_t)(lvl > 255.0f ? 255 : (uint8_t)lvl); wc->dirty = 1; }
+    }
+    w->energy_used += 1.0f;
+}
+
+static void tool_repair(NexusWorld *w)
+{
+    uint32_t i;
+    for (i = 1; i < w->entity_count; i++) {
+        if (dist3(w->entities[0].pos, w->entities[i].pos) < 4.0f) {
+            w->entities[i].stress_ticks = 0;
+            w->entities[i].repaired = 60.0f;
+            w->entities[i].stress_ratio = 0.0f;
+        }
+    }
+    w->energy_used += 1.0f;
+}
+
+void nw_exec_tool(NexusWorld *w, const NexusAction *act)
+{
+    if (!w->entity_count) return;
+    switch (act->tool_op) {
+    case NW_TOOL_GRAB_DROP:     tool_grab(w); w->energy_used += 0.0f; break;
+    case NW_TOOL_SPAWN_BLOCK:   tool_spawn(w, act); break;
+    case NW_TOOL_SCULPT_VOXEL:  tool_sculpt(w, act); break;
+    case NW_TOOL_WELD_MERGE:    tool_weld(w); break;
+    case NW_TOOL_WIRE_SIGNAL:   tool_wire(w, act); break;
+    case NW_TOOL_REPAIR_STRESS: tool_repair(w); break;
+    default: break;
+    }
+}
