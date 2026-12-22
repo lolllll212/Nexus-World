@@ -305,7 +305,8 @@ NwStatus nw_deserialize_hot(NexusWorld *w, const void *src, size_t len)
     }
     nw_rebuild_slots(w);
     nw_goal_reset_baseline(w);
-    /* recompute load-dependent telemetry so hash-adjacent fields are sane */
+    /* recompute derived fields (signal nets are not serialised) */
+    nw_update_signals(w);
     nw_update_stress(w);
     (void)nw_compute_enclosure(w);
     return rd.err ? NW_ERR_INVALID_ARG : NW_OK;
@@ -372,6 +373,72 @@ NwStatus nexus_world_load_wal(NexusWorld *w, const char *path)
     return NW_OK;
 }
 
+NwStatus nexus_world_replay_verify(const char *path,
+                                   uint64_t *out_actual_hash,
+                                   uint64_t *out_expected_hash)
+{
+    FILE *f;
+    uint32_t magic = 0, abi = 0;
+    uint64_t seed = 0, tick = 0, count = 0, expected = 0;
+    NexusAction *acts = NULL;
+    NexusWorld *w = NULL;
+    NexusWorldConfig cfg;
+    uint64_t i;
+    uint32_t saved_substeps = 0, saved_maxent = 0, saved_maxch = 0;
+    NwStatus st;
+    if (!path || !out_actual_hash || !out_expected_hash) return NW_ERR_INVALID_ARG;
+    *out_actual_hash = 0; *out_expected_hash = 0;
+    f = fopen(path, "rb");
+    if (!f) return NW_ERR_IO;
+    if (fread(&magic, 4, 1, f) != 1 || magic != NW_RPL_MAGIC) { fclose(f); return NW_ERR_INVALID_ARG; }
+    if (fread(&abi, 4, 1, f) != 1 || abi != NEXUS_WORLD_ABI_VERSION) { fclose(f); return NW_ERR_VERSION_MISMATCH; }
+    {
+        uint32_t substeps = 0, maxent = 0, maxch = 0;
+        if (fread(&seed, 8, 1, f) != 1 || fread(&tick, 8, 1, f) != 1 ||
+            fread(&count, 8, 1, f) != 1 || fread(&expected, 8, 1, f) != 1 ||
+            count > (1ull << 22)) {
+            fclose(f); return NW_ERR_INVALID_ARG;
+        }
+        /* config fingerprint written by current exporters; tolerate its
+         * absence only if the file then fails the action read below */
+        if (fread(&substeps, 4, 1, f) == 1 && fread(&maxent, 4, 1, f) == 1 &&
+            fread(&maxch, 4, 1, f) == 1) {
+            saved_substeps = substeps; saved_maxent = maxent; saved_maxch = maxch;
+        }
+    }
+    (void)tick;
+    *out_expected_hash = expected;
+    if (count) {
+        acts = (NexusAction *)malloc((size_t)count * sizeof(NexusAction));
+        if (!acts) { fclose(f); return NW_ERR_OUT_OF_MEMORY; }
+        if (fread(acts, sizeof(NexusAction), (size_t)count, f) != (size_t)count) {
+            free(acts); fclose(f); return NW_ERR_IO;
+        }
+    }
+    fclose(f);
+    memset(&cfg, 0, sizeof(cfg));
+    cfg.abi_version = NEXUS_WORLD_ABI_VERSION;
+    cfg.seed = (uint32_t)seed;
+    cfg.substeps = saved_substeps;
+    cfg.max_entities = saved_maxent;
+    cfg.max_chunks = saved_maxch;
+    st = nexus_world_create(&cfg, &w);
+    if (st != NW_OK) { free(acts); return st; }
+    /* create() already built the starter scene for cfg.seed; reset for clarity */
+    st = nexus_world_reset(w, (uint32_t)seed ? (uint32_t)seed : 1u,
+                           NW_OBS_FLAG_OCC_ONLY, NULL);
+    if (st == NW_OK) {
+        for (i = 0; i < count; i++) {
+            st = nexus_world_step(w, &acts[i], 1, NW_OBS_FLAG_OCC_ONLY, NULL);
+            if (st != NW_OK) break;
+        }
+    }
+    *out_actual_hash = nw_hash_world(w);
+    nexus_world_destroy(w);
+    free(acts);
+    return st;
+}
+
 NwStatus nexus_world_export_replay(const NexusWorld *w, const char *path)
 {
     FILE *f;
@@ -387,6 +454,10 @@ NwStatus nexus_world_export_replay(const NexusWorld *w, const char *path)
     fwrite(&tick, 8, 1, f);
     fwrite(&rl, 8, 1, f);
     fwrite(&hash, 8, 1, f);
+    /* sim-config fingerprint so audits re-simulate under identical rules */
+    fwrite(&w->cfg.substeps, 4, 1, f);
+    fwrite(&w->cfg.max_entities, 4, 1, f);
+    fwrite(&w->cfg.max_chunks, 4, 1, f);
     if (rl) fwrite(w->replay, sizeof(NexusAction), (size_t)rl, f);
     fclose(f);
     return NW_OK;

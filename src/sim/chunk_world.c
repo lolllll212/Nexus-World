@@ -111,7 +111,158 @@ int nw_mat_solid_for_chunk(const NexusWorld *w, const NwChunk *c, int mat)
 int nw_chunk_solid_at(const NexusWorld *w, const NwChunk *c, int lx, int ly, int lz)
 {
     int mat = c->vox[lx + 16 * lz + 256 * ly];
+    if (mat == NW_MAT_DOOR) {
+        int32_t wx = c->c[0] * 16 + lx, wy = c->c[1] * 16 + ly, wz = c->c[2] * 16 + lz;
+        return !nw_door_powered(w, wx, wy, wz);
+    }
     return nw_mat_solid_for_chunk(w, c, mat);
+}
+
+/* --------------------------------------------------------- signal nets */
+/*
+ * Per-voxel signal field, recomputed from scratch every tick (derived
+ * state: excluded from the state hash and from hot-state serialisation,
+ * rebuilt by nw_update_signals after load/reset):
+ *   - SENSOR voxels emit 255 while any entity centre is within 2.0 m.
+ *   - WIRE voxels in a chunk with an injector level (WIRE_SIGNAL tool =
+ *     chunk->sig, or the agent's transient signal_current in its chunk)
+ *     are sources at that level.
+ *   - WIRE / ACTUATOR / SENSOR voxels conduct: level relaxes across the
+ *     6-neighbourhood (crossing chunk boundaries) to a fixpoint.
+ *   - DOOR voxels are open iff their own cell or any neighbour is powered.
+ */
+int nw_signal_at(const NexusWorld *w, int32_t x, int32_t y, int32_t z)
+{
+    NwChunk *c = nw_chunk_find(w, floordiv16(x), floordiv16(y), floordiv16(z));
+    if (!c) return 0;
+    return c->sigvox[local16(x) + 16 * local16(z) + 256 * local16(y)];
+}
+
+int nw_door_powered(const NexusWorld *w, int32_t x, int32_t y, int32_t z)
+{
+    static const int32_t d[7][3] = {
+        {0,0,0},{1,0,0},{-1,0,0},{0,1,0},{0,-1,0},{0,0,1},{0,0,-1}
+    };
+    int i;
+    for (i = 0; i < 7; i++) {
+        int32_t nx = x + d[i][0], ny = y + d[i][1], nz = z + d[i][2];
+        int mat = nw_voxel_get(w, nx, ny, nz);
+        /* Only conductor cells carry meaningful signal; ignoring stale
+         * field values on other materials keeps door logic correct even
+         * for chunks whose field we decline to rewrite (CoW sharing). */
+        if (mat == NW_MAT_WIRE || mat == NW_MAT_SENSOR || mat == NW_MAT_ACTUATOR) {
+            if (nw_signal_at(w, nx, ny, nz) > 0) return 1;
+        }
+    }
+    return 0;
+}
+
+typedef struct { int32_t x, y, z; uint8_t mat; } SigCell;
+
+void nw_update_signals(NexusWorld *w)
+{
+    SigCell *cells = NULL;
+    size_t ncells = 0, cap = 0, i;
+    int32_t acx = 0, acy = 0, acz = 0;
+    uint32_t ci;
+    if (!w) return;
+    for (ci = 0; ci < w->chunk_count; ci++) {
+        NwChunk *c = w->chunks[ci];
+        /* CoW forks share pages: the signal field is per-world derived
+         * state, so never write it into a shared page -- clone first if
+         * this chunk is shared and we are about to stamp it. Stamping is
+         * skipped entirely for chunks with no signal materials (the vast
+         * majority), decided by a quick pre-scan below per chunk. */
+        int any = 0, lx, ly, lz;
+        int32_t wx0 = c->c[0] * 16, wy0 = c->c[1] * 16, wz0 = c->c[2] * 16;
+        (void)wx0; (void)wy0; (void)wz0;
+        for (i = 0; i < NW_CHUNK_VOXELS; i++) {
+            uint8_t m = c->vox[i];
+            if (m == NW_MAT_WIRE || m == NW_MAT_SENSOR || m == NW_MAT_ACTUATOR) { any = 1; break; }
+        }
+        if (!any) continue; /* no conductors: field ignored via nw_door_powered */
+        if (c->refcount > 1) c = nw_chunk_cow(w, c);
+        if (!c) continue;
+        memset(c->sigvox, 0, sizeof(c->sigvox));
+        for (ly = 0; ly < 16; ly++)
+        for (lz = 0; lz < 16; lz++)
+        for (lx = 0; lx < 16; lx++) {
+            uint8_t m = c->vox[lx + 16 * lz + 256 * ly];
+            if (m == NW_MAT_WIRE || m == NW_MAT_SENSOR || m == NW_MAT_ACTUATOR) {
+                if (ncells >= cap) {
+                    size_t ncap = cap ? cap * 2 : 256;
+                    SigCell *np = (SigCell *)realloc(cells, ncap * sizeof(SigCell));
+                    if (!np) { free(cells); return; }
+                    cells = np; cap = ncap;
+                }
+                cells[ncells].x = c->c[0] * 16 + lx;
+                cells[ncells].y = c->c[1] * 16 + ly;
+                cells[ncells].z = c->c[2] * 16 + lz;
+                cells[ncells].mat = m;
+                ncells++;
+            }
+        }
+    }
+    if (ncells == 0) { free(cells); return; }
+    if (w->entity_count) {
+        acx = floordiv16((int32_t)floorf(w->entities[0].pos[0]));
+        acy = floordiv16((int32_t)floorf(w->entities[0].pos[1]));
+        acz = floordiv16((int32_t)floorf(w->entities[0].pos[2]));
+    }
+    /* sources */
+    for (i = 0; i < ncells; i++) {
+        SigCell *s = &cells[i];
+        NwChunk *c = nw_chunk_find(w, floordiv16(s->x), floordiv16(s->y), floordiv16(s->z));
+        uint8_t lvl = 0;
+        if (!c) continue;
+        if (s->mat == NW_MAT_SENSOR) {
+            float cx = (float)s->x + 0.5f, cy = (float)s->y + 0.5f, cz = (float)s->z + 0.5f;
+            uint32_t e;
+            for (e = 0; e < w->entity_count; e++) {
+                float dx = w->entities[e].pos[0] - cx;
+                float dy = w->entities[e].pos[1] - cy;
+                float dz = w->entities[e].pos[2] - cz;
+                if (dx*dx + dy*dy + dz*dz <= 2.0f * 2.0f) { lvl = 255; break; }
+            }
+        } else if (s->mat == NW_MAT_WIRE) {
+            lvl = c->sig;
+            if (floordiv16(s->x) == acx && floordiv16(s->y) == acy && floordiv16(s->z) == acz &&
+                w->signal_current > (float)lvl) {
+                lvl = (uint8_t)(w->signal_current > 255.0f ? 255 : (uint8_t)w->signal_current);
+            }
+        }
+        if (lvl) {
+            int lx = local16(s->x), ly = local16(s->y), lz = local16(s->z);
+            c->sigvox[lx + 16 * lz + 256 * ly] = lvl;
+        }
+    }
+    /* relaxation to fixpoint (bounded sweeps; wires are short by design) */
+    {
+        static const int32_t d[6][3] = {{1,0,0},{-1,0,0},{0,1,0},{0,-1,0},{0,0,1},{0,0,-1}};
+        int sweep;
+        for (sweep = 0; sweep < 64; sweep++) {
+            int changed = 0;
+            for (i = 0; i < ncells; i++) {
+                SigCell *s = &cells[i];
+                int cur = nw_signal_at(w, s->x, s->y, s->z);
+                int best = cur, k;
+                for (k = 0; k < 6; k++) {
+                    int v = nw_signal_at(w, s->x + d[k][0], s->y + d[k][1], s->z + d[k][2]);
+                    if (v > best) best = v;
+                }
+                if (best > cur) {
+                    NwChunk *c = nw_chunk_find(w, floordiv16(s->x), floordiv16(s->y), floordiv16(s->z));
+                    if (c) {
+                        int lx = local16(s->x), ly = local16(s->y), lz = local16(s->z);
+                        c->sigvox[lx + 16 * lz + 256 * ly] = (uint8_t)best;
+                    }
+                    changed = 1;
+                }
+            }
+            if (!changed) break;
+        }
+    }
+    free(cells);
 }
 
 int nw_voxel_solid(const NexusWorld *w, int32_t x, int32_t y, int32_t z)

@@ -203,7 +203,7 @@ static float ray_voxels(NexusWorld *w, const float o[3], const float d[3],
             mat = cache->vox[lx + 16 * lz + 256 * ly];
         }
         if (mat != NW_MAT_EMPTY && t > 0.0f &&
-            nw_mat_solid_for_chunk(w, cache, mat)) {
+            nw_voxel_solid(w, cx, cy, cz)) { /* door-aware (signal nets) */
             if (out_mat) *out_mat = mat;
             out_n[0] = out_n[1] = out_n[2] = 0.0f;
             if (axis >= 0) out_n[axis] = axis == 0 ? -(float)sx : axis == 1 ? -(float)sy : -(float)sz;

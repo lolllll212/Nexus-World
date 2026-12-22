@@ -24,11 +24,12 @@ from typing import Dict, Optional
 from netron_bridge import BlueprintGate
 from nexus_env import (
     NW_OBS_FLAG_OCC_ONLY, TOOL_NONE, NexusWorld, make_action, make_goal,
+    replay_verify,
 )
 
 TOOLS = [
     "trunk_status", "fork_dream", "verify_blueprint", "step_trunk",
-    "export_glb", "set_goal", "save_wal", "load_wal",
+    "export_glb", "set_goal", "save_wal", "load_wal", "audit_replay",
 ]
 
 
@@ -67,6 +68,7 @@ class NexusMcpAdapter:
             "set_goal": self._set_goal,
             "save_wal": self._save_wal,
             "load_wal": self._load_wal,
+            "audit_replay": self._audit_replay,
         }.get(name)
         if handler is None:
             return {"error": f"unknown tool {name!r}", "tools": TOOLS}
@@ -156,6 +158,9 @@ class NexusMcpAdapter:
     def _load_wal(self, args: Dict) -> Dict:
         self.trunk.load_wal(args["path"])
         return {"state_hash": self.trunk.state_hash()}
+
+    def _audit_replay(self, args: Dict) -> Dict:
+        return replay_verify(args["path"])
 
     # -- optional real MCP server -------------------------------------------
     def serve(self, host: str = "127.0.0.1", port: int = 8000):  # pragma: no cover

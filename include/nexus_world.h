@@ -80,8 +80,9 @@ typedef enum {
     NW_TOOL_SPAWN_BLOCK = 2, /* Spawn material block near the agent */
     NW_TOOL_SCULPT_VOXEL= 3, /* Place/remove one voxel (material 0 removes) */
     NW_TOOL_WELD_MERGE  = 4, /* Fuse two blocks into one compound rigid body */
-    NW_TOOL_WIRE_SIGNAL = 5, /* Emit signal; wired doors in this chunk open */
-    NW_TOOL_REPAIR_STRESS = 6 /* Zero nearby stress timers, temporary yield boost */
+    NW_TOOL_WIRE_SIGNAL = 5, /* Inject signal into this chunk's wire network */
+    NW_TOOL_REPAIR_STRESS = 6, /* Zero nearby stress timers, temporary yield boost */
+    NW_TOOL_ROTATE        = 7  /* Rotate held (else nearest) block 90° about Y */
 } NwToolOp;
 
 /* Voxel / block materials. Also used as per-pixel semantic IDs.
@@ -257,6 +258,12 @@ NW_API NwStatus    nexus_world_verify_blueprint(const NexusWorld *w, const Nexus
 NW_API NwStatus    nexus_world_save_wal(const NexusWorld *w, const char *path);
 NW_API NwStatus    nexus_world_load_wal(NexusWorld *w, const char *path);
 NW_API NwStatus    nexus_world_export_replay(const NexusWorld *w, const char *path);
+/* Re-simulate a replay file from its seed and report the resulting hash
+ * (*out_actual) vs the hash recorded at export (*out_expected). NW_OK means
+ * the file parsed and replayed; equality of the two hashes is the audit. */
+NW_API NwStatus    nexus_world_replay_verify(const char *path,
+                                             uint64_t *out_actual_hash,
+                                             uint64_t *out_expected_hash);
 NW_API NwStatus    nexus_world_export_glb(const NexusWorld *w, const char *path);
 
 #ifdef __cplusplus

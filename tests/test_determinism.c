@@ -332,6 +332,121 @@ int main(void)
         }
     }
 
+    /* Signal network: sensor -> wire -> door (per-voxel propagation) */
+    {
+        NexusWorld *ws = make_world(21);
+        int door_word = (11 + 16 * 8 + 256 * 8) / 64;       /* cell (3,0,0) local (11,8,8) */
+        int door_bit = (11 + 16 * 8 + 256 * 8) % 64;
+        NexusAction a;
+        (void)nexus_world_reset(ws, 21, NW_OBS_FLAG_OCC_ONLY, obs);
+        /* wire at (2,0,0), door at (3,0,0): no sources yet -> door shut */
+        memset(&a, 0, sizeof(a));
+        a.tool_op = NW_TOOL_SCULPT_VOXEL;
+        a.tool_param[0] = 2.0f; a.tool_param[3] = 4.0f; /* wire */
+        (void)nexus_world_step(ws, &a, 1, NW_OBS_FLAG_OCC_ONLY, obs);
+        memset(&a, 0, sizeof(a));
+        a.tool_op = NW_TOOL_SCULPT_VOXEL;
+        a.tool_param[0] = 3.0f; a.tool_param[3] = 7.0f; /* door */
+        (void)nexus_world_step(ws, &a, 1, NW_OBS_FLAG_OCC_ONLY, obs);
+        CHECK((obs->occ_16x16x16[door_word] >> door_bit) & 1ULL,
+              "door is shut with an unpowered wire");
+        /* sensor beside the agent at (1,0,0): emits, wire conducts, door opens */
+        memset(&a, 0, sizeof(a));
+        a.tool_op = NW_TOOL_SCULPT_VOXEL;
+        a.tool_param[0] = 1.0f; a.tool_param[3] = 5.0f; /* sensor */
+        (void)nexus_world_step(ws, &a, 1, NW_OBS_FLAG_OCC_ONLY, obs);
+        CHECK(!((obs->occ_16x16x16[door_word] >> door_bit) & 1ULL),
+              "sensor->wire->door: door opens when powered");
+        /* remove the sensor: the network de-powers and the door shuts again */
+        memset(&a, 0, sizeof(a));
+        a.tool_op = NW_TOOL_SCULPT_VOXEL;
+        a.tool_param[0] = 1.0f; a.tool_param[3] = 0.0f; /* remove */
+        (void)nexus_world_step(ws, &a, 1, NW_OBS_FLAG_OCC_ONLY, obs);
+        CHECK((obs->occ_16x16x16[door_word] >> door_bit) & 1ULL,
+              "door shuts again when the sensor is removed");
+        nexus_world_destroy(ws);
+    }
+
+    /* Rotate tool: quarter-turn an elongated welded compound */
+    {
+        NexusWorld *wr = make_world(31);
+        NexusAction a;
+        uint64_t occ_before[64];
+        int occ_changed = 0, k;
+        (void)nexus_world_reset(wr, 31, NW_OBS_FLAG_OCC_ONLY, obs);
+        /* turn around first: the -Z side is clear of the starter cluster,
+         * so the weld pair below merges with each other, not a starter block */
+        memset(&a, 0, sizeof(a));
+        a.look[0] = 3.14159265f;
+        (void)nexus_world_step(wr, &a, 1, NW_OBS_FLAG_OCC_ONLY, obs);
+        memset(&a, 0, sizeof(a));
+        a.tool_op = NW_TOOL_SPAWN_BLOCK; a.tool_param[3] = 3.0f; /* metal */
+        (void)nexus_world_step(wr, &a, 1, NW_OBS_FLAG_OCC_ONLY, obs);
+        memset(&a, 0, sizeof(a));
+        a.tool_op = NW_TOOL_SPAWN_BLOCK;
+        a.tool_param[0] = 1.0f; a.tool_param[3] = 3.0f; /* touching neighbour */
+        (void)nexus_world_step(wr, &a, 1, NW_OBS_FLAG_OCC_ONLY, obs);
+        memset(&a, 0, sizeof(a));
+        a.tool_op = NW_TOOL_WELD_MERGE;
+        (void)nexus_world_step(wr, &a, 1, NW_OBS_FLAG_OCC_ONLY, obs);
+        for (k = 0; k < 5; k++) {
+            memset(&a, 0, sizeof(a));
+            (void)nexus_world_step(wr, &a, 1, NW_OBS_FLAG_OCC_ONLY, obs);
+        }
+        memcpy(occ_before, obs->occ_16x16x16, sizeof(occ_before));
+        memset(&a, 0, sizeof(a));
+        a.tool_op = NW_TOOL_ROTATE;
+        (void)nexus_world_step(wr, &a, 1, NW_OBS_FLAG_OCC_ONLY, obs);
+        for (k = 0; k < 64; k++)
+            if (occ_before[k] != obs->occ_16x16x16[k]) occ_changed = 1;
+        CHECK(occ_changed, "ROTATE quarter-turns the welded compound (occ footprint changes)");
+        nexus_world_destroy(wr);
+    }
+
+    /* Replay audit: recorded flight recorder re-simulates to the same hash */
+    {
+        NexusWorld *wp = make_world(77);
+        char rp[128];
+        uint64_t actual = 0, expected = 0;
+        FILE *f;
+        long fsize = 0;
+        (void)nexus_world_reset(wp, 77, NW_OBS_FLAG_OCC_ONLY, obs);
+        for (t = 0; t < 80; t++) {
+            NexusAction a;
+            memset(&a, 0, sizeof(a));
+            a.move[0] = 0.5f;
+            a.look[0] = 0.01f;
+            if (t == 40) { a.tool_op = NW_TOOL_SPAWN_BLOCK; a.tool_param[3] = 2.0f; }
+            (void)nexus_world_step(wp, &a, 1,
+                                   NW_OBS_FLAG_OCC_ONLY | NW_OBS_FLAG_RECORD, obs);
+        }
+        snprintf(rp, sizeof(rp), "/tmp/nw_test_%ld.replay", (long)getpid());
+        CHECK(nexus_world_export_replay(wp, rp) == NW_OK, "export replay for audit");
+        CHECK(nexus_world_replay_verify(rp, &actual, &expected) == NW_OK, "replay audit runs");
+        printf("     replay audit actual=%016llx expected=%016llx\n",
+               (unsigned long long)actual, (unsigned long long)expected);
+        CHECK(actual == expected && actual == nexus_world_state_hash(wp),
+              "replay audit hash matches the live world hash");
+        f = fopen(rp, "rb");
+        if (f) { fseek(f, 0, SEEK_END); fsize = ftell(f); fclose(f); remove(rp); }
+        CHECK(fsize > 80 * 52, "replay file contains the recorded actions");
+        nexus_world_destroy(wp);
+    }
+
+    /* Greedy GLB: starter export must be far below the naive cube-per-voxel size */
+    {
+        char gl[128];
+        FILE *f;
+        long sz = 0;
+        snprintf(gl, sizeof(gl), "/tmp/nw_test_%ld.glb", (long)getpid());
+        (void)nexus_world_reset(w, 42, NW_OBS_FLAG_OCC_ONLY, obs);
+        CHECK(nexus_world_export_glb(w, gl) == NW_OK, "export greedy glb");
+        f = fopen(gl, "rb");
+        if (f) { fseek(f, 0, SEEK_END); sz = ftell(f); fclose(f); remove(gl); }
+        printf("     greedy glb size=%ld bytes\n", sz);
+        CHECK(sz > 1000 && sz < 200000, "greedy-meshed glb is compact (<200KB starter)");
+    }
+
     /* Stress fracture: a tall wood tower must crush its base eventually.
      * Spawn 14 wood blocks stacked at one spot via repeated spawn+lifts. */
     {

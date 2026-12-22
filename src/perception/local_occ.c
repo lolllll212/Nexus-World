@@ -75,7 +75,9 @@ void nw_build_occ(const NexusWorld *w, NexusObs *obs)
                         int mat;
                         if (ox < 0 || ox > 15) continue;
                         mat = c->vox[lx + 16 * lz + 256 * ly];
-                        if (nw_mat_solid_for_chunk(w, c, mat))
+                        if (mat == NW_MAT_DOOR
+                                ? !nw_door_powered(w, cx * 16 + lx, cy * 16 + ly, cz * 16 + lz)
+                                : nw_mat_solid_for_chunk(w, c, mat))
                             occ_set_bit(obs, (int)ox, (int)oy, (int)oz);
                     }
                 }

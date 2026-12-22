@@ -47,7 +47,10 @@ typedef struct {
 typedef struct NwChunk {
     int32_t  c[3];                       /* chunk coordinates */
     uint8_t  vox[NW_CHUNK_VOXELS];       /* index x + 16*z + 256*y */
-    uint8_t  sig;                        /* sticky signal level of this chunk */
+    uint8_t  sigvox[NW_CHUNK_VOXELS];    /* per-voxel signal level (derived,
+                                          * recomputed each tick; not hashed
+                                          * or serialised -- see chunk_world.c) */
+    uint8_t  sig;                        /* sticky injector level of this chunk */
     uint8_t  dirty;                      /* modified since last sync */
     int32_t  refcount;                   /* worlds sharing this page */
     uint32_t pad;
@@ -128,6 +131,9 @@ int      nw_voxel_set(NexusWorld *w, int32_t x, int32_t y, int32_t z, uint32_t m
 int      nw_mat_solid_for_chunk(const NexusWorld *w, const NwChunk *c, int mat);
 int      nw_voxel_solid(const NexusWorld *w, int32_t x, int32_t y, int32_t z);
 int      nw_chunk_solid_at(const NexusWorld *w, const NwChunk *c, int lx, int ly, int lz);
+int      nw_signal_at(const NexusWorld *w, int32_t x, int32_t y, int32_t z);
+int      nw_door_powered(const NexusWorld *w, int32_t x, int32_t y, int32_t z);
+void     nw_update_signals(NexusWorld *w); /* per-voxel sensor/wire network solve */
 
 float nw_mat_density(uint32_t mat);
 float nw_mat_yield(uint32_t mat);      /* kg-force per m^2 at ratio 1.0 */

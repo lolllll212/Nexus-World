@@ -113,12 +113,36 @@ def main():
             doc = json.loads(js)
             check(doc["asset"]["version"] == "2.0" and "meshes" in doc,
                   "glb JSON chunk parses with mesh")
+            npos = doc["accessors"][0]["count"]
+            check(npos < 2000,
+                  f"greedy meshing keeps starter glb compact ({npos} verts, naive ~24k)")
 
             wal = os.path.join(td, "w.wal")
             w.save_wal(wal)
             with NexusWorld(seed=999) as w2:
                 w2.load_wal(wal)
                 check(w2.state_hash() == w.state_hash(), "WAL round-trip hash")
+
+    # replay audit + SHM publish/read (v2.1)
+    with NexusWorld(seed=77, enable_wal=True) as w:
+        w.reset(77)
+        for t in range(60):
+            w.step([0.5, 0, 0, 0.01, 0, 0, 0, 0, 0])
+        with tempfile.TemporaryDirectory() as td:
+            rp = os.path.join(td, "flight.replay")
+            w.export_replay(rp)
+            audit = ne.replay_verify(rp)
+            check(audit["matches"] and audit["actual_hash"] == w.state_hash(),
+                  "replay audit re-simulates to the live hash")
+        check(w.publish_shm("nexus_world_pytest"), "shm publish ok")
+        snap = ne.read_shm_snapshot("nexus_world_pytest")
+        check(snap is not None and snap["tick"] == 60
+              and snap["state_hash"] == w.state_hash(),
+              "shm snapshot round-trips tick+hash")
+        # ROTATE tool constant wired through the bridge energy table
+        from netron_bridge import plan_energy
+        e = plan_energy([ne.make_action(tool_op=ne.TOOL_ROTATE)])
+        check(e == 1.0, "ROTATE tool_op recognised by netron bridge")
 
     # batch env: one C call, hashes match singles
     with NexusBatchEnv(4, seed=100) as env:

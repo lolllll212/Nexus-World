@@ -59,6 +59,7 @@ TOOL_SCULPT_VOXEL = 3
 TOOL_WELD_MERGE = 4
 TOOL_WIRE_SIGNAL = 5
 TOOL_REPAIR_STRESS = 6
+TOOL_ROTATE = 7
 
 MAT_EMPTY, MAT_STONE, MAT_WOOD, MAT_METAL, MAT_WIRE, MAT_SENSOR, MAT_ACTUATOR, MAT_DOOR = range(8)
 
@@ -158,6 +159,25 @@ assert ctypes.sizeof(NexusWorldConfig) == 32
 assert ctypes.sizeof(NexusVerifyReport) == 32
 
 
+class NexusShmSnapshot(ctypes.Structure):
+    """Mirror of nexus_shm.h NexusShmSnapshot (808 bytes)."""
+    _fields_ = [
+        ("magic", ctypes.c_uint32),
+        ("version", ctypes.c_uint32),
+        ("seq", ctypes.c_uint64),
+        ("tick", ctypes.c_uint64),
+        ("state_hash", ctypes.c_uint64),
+        ("occ", ctypes.c_uint64 * NW_LOCAL_OCC_WORDS),
+        ("proprio", ctypes.c_float * NW_PROPRIO_DIM),
+        ("telemetry", ctypes.c_float * NW_TELEMETRY_DIM),
+        ("done_reason", ctypes.c_uint32),
+        ("reserved", ctypes.c_uint32),
+    ]
+
+
+assert ctypes.sizeof(NexusShmSnapshot) == 808, ctypes.sizeof(NexusShmSnapshot)
+
+
 class NexusError(RuntimeError):
     def __init__(self, code: int, msg: str = ""):
         self.code = code
@@ -246,6 +266,19 @@ class _Lib:
         lib.nexus_world_export_replay.argtypes = [P, ctypes.c_char_p]
         lib.nexus_world_export_glb.restype = ctypes.c_int
         lib.nexus_world_export_glb.argtypes = [P, ctypes.c_char_p]
+        lib.nexus_world_replay_verify.restype = ctypes.c_int
+        lib.nexus_world_replay_verify.argtypes = [ctypes.c_char_p,
+                                                  ctypes.POINTER(ctypes.c_uint64),
+                                                  ctypes.POINTER(ctypes.c_uint64)]
+        # SHM snapshot bus (same shared library)
+        lib.nexus_shm_open.restype = P
+        lib.nexus_shm_open.argtypes = [ctypes.c_char_p, ctypes.c_int]
+        lib.nexus_shm_close.restype = None
+        lib.nexus_shm_close.argtypes = [P]
+        lib.nexus_shm_publish.restype = ctypes.c_int
+        lib.nexus_shm_publish.argtypes = [P, ctypes.POINTER(NexusShmSnapshot)]
+        lib.nexus_shm_read.restype = ctypes.c_int
+        lib.nexus_shm_read.argtypes = [P, ctypes.POINTER(NexusShmSnapshot)]
         if lib.nexus_world_abi_version() != NW_ABI_VERSION:
             raise RuntimeError(f"ABI mismatch: library reports "
                                f"{lib.nexus_world_abi_version()}, expected {NW_ABI_VERSION}")
@@ -378,6 +411,8 @@ class NexusWorld:
                  _handle=None):
         self._lib = lib(lib_path)
         self._obs = NexusObs()
+        self._shm_handle = None
+        self._shm_name = None
         if _handle is not None:
             self._handle = _handle
             return
@@ -399,6 +434,10 @@ class NexusWorld:
 
     # -- lifecycle --------------------------------------------------------
     def close(self):
+        if getattr(self, "_shm_handle", None) is not None:
+            self._lib.lib.nexus_shm_close(self._shm_handle)
+            self._shm_handle = None
+            self._shm_name = None
         if getattr(self, "_handle", None) is not None:
             self._lib.lib.nexus_world_destroy(self._handle)
             self._handle = None
@@ -528,6 +567,77 @@ class NexusWorld:
     def export_glb(self, path: str):
         self._check(self._lib.lib.nexus_world_export_glb(
             self.handle, os.fsencode(path)))
+
+    # -- SHM snapshot bus ---------------------------------------------------
+    def publish_shm(self, name: str = "nexus_world_snap") -> bool:
+        """Publish the latest observation (occ+proprio+telemetry+hash) to the
+        named SHM segment for viewers/trainers. Opens the segment on first
+        use and reuses it. Returns True on success."""
+        if self._shm_handle is None or self._shm_name != name:
+            if self._shm_handle is not None:
+                self._lib.lib.nexus_shm_close(self._shm_handle)
+            h = self._lib.lib.nexus_shm_open(os.fsencode(name), 1)
+            if not h:
+                raise NexusError(NW_ERR_IO, f"cannot open shm segment {name!r}")
+            self._shm_handle = h
+            self._shm_name = name
+        snap = NexusShmSnapshot()
+        snap.magic = 0x4D58534E
+        snap.version = 1
+        snap.tick = int(self._obs.tick)
+        snap.state_hash = int(self._obs.state_hash)
+        for i in range(NW_LOCAL_OCC_WORDS):
+            snap.occ[i] = int(self._obs.occ_16x16x16[i])
+        for i in range(NW_PROPRIO_DIM):
+            snap.proprio[i] = float(self._obs.proprio[i])
+        for i in range(NW_TELEMETRY_DIM):
+            snap.telemetry[i] = float(self._obs.telemetry[i])
+        snap.done_reason = int(self._obs.done_reason)
+        return self._lib.lib.nexus_shm_publish(
+            self._shm_handle, ctypes.byref(snap)) == 0
+
+
+def read_shm_snapshot(name: str = "nexus_world_snap") -> Optional[Dict]:
+    """Attach (read-only) to a segment and read one snapshot dict, or None
+    if no publisher has written yet. This is the viewer-side API."""
+    L = lib()
+    h = L.lib.nexus_shm_open(os.fsencode(name), 0)
+    if not h:
+        h = L.lib.nexus_shm_open(os.fsencode(name), 1)
+    if not h:
+        return None
+    try:
+        snap = NexusShmSnapshot()
+        if L.lib.nexus_shm_read(h, ctypes.byref(snap)) != 0:
+            return None
+        return {
+            "tick": int(snap.tick),
+            "state_hash": int(snap.state_hash),
+            "done_reason": int(snap.done_reason),
+            "occ": np.array(snap.occ, dtype=np.uint64),
+            "proprio": np.array(snap.proprio, dtype=np.float32),
+            "telemetry": np.array(snap.telemetry, dtype=np.float32),
+        }
+    finally:
+        L.lib.nexus_shm_close(h)
+
+
+def replay_verify(path: str) -> Dict:
+    """Audit a flight-recorder replay: re-simulate from its seed under its
+    recorded config fingerprint and compare hashes."""
+    L = lib()
+    actual = ctypes.c_uint64(0)
+    expected = ctypes.c_uint64(0)
+    code = L.lib.nexus_world_replay_verify(os.fsencode(path),
+                                           ctypes.byref(actual),
+                                           ctypes.byref(expected))
+    if code != NW_OK:
+        raise NexusError(code, f"replay audit failed for {path}")
+    return {
+        "matches": int(actual.value) == int(expected.value),
+        "actual_hash": int(actual.value),
+        "expected_hash": int(expected.value),
+    }
 
 
 # --------------------------------------------------------------------------
@@ -677,5 +787,6 @@ __all__ = [
     "NexusError", "make_action", "make_goal", "obs_to_dict", "occ_to_cube",
     "NW_OBS_FLAG_OCC_ONLY", "NW_OBS_FLAG_FULL_RAY", "NW_OBS_FLAG_RECORD",
     "TOOL_NONE", "TOOL_GRAB_DROP", "TOOL_SPAWN_BLOCK", "TOOL_SCULPT_VOXEL",
-    "TOOL_WELD_MERGE", "TOOL_WIRE_SIGNAL", "TOOL_REPAIR_STRESS",
+    "TOOL_WELD_MERGE", "TOOL_WIRE_SIGNAL", "TOOL_REPAIR_STRESS", "TOOL_ROTATE",
+    "NexusShmSnapshot", "read_shm_snapshot", "replay_verify",
 ]

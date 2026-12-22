@@ -98,7 +98,7 @@ uint64_t h = nexus_world_state_hash(w);             // fork/replay audits
 | `perception/raycast_avx2.c` | voxel DDA + entity slab sweep with AVX2 8-wide packet path (scalar fallback) |
 | `perception/local_occ.c` | 512 B egocentric occupancy cube + octahedral normals + proprio/telemetry assembly |
 | `verify/blueprint_gate.c` | non-mutating plan verification on a private fork → counterexample report |
-| `export/glb_writer.c` | dependency-free binary glTF 2.0 export (per-vertex colour cubes) |
+| `export/glb_writer.c` | dependency-free binary glTF 2.0 export (greedy-meshed, per-vertex colour) |
 
 ### Python layer (`python/`)
 - `nexus_env.py` — ctypes mirror of the ABI (sizes asserted), single +
@@ -132,9 +132,33 @@ uint64_t h = nexus_world_state_hash(w);             // fork/replay audits
 - **Stress** is an intentionally cheap load model: mass propagates down
   the support graph; ratio > 1 sustained 0.75 s crushes the entity — a
   14-high wooden tower really does collapse its base (tested).
-- **Signals:** wire/actuator/door voxels; a WIRE_SIGNAL action powers its
-  chunk so doors open. Shelter score = fraction of 14 escape rays blocked
-  within 4 m — survival pressure with real geometry behind it.
+- **Signals:** per-voxel sensor→wire/actuator→door networks solved to a
+  fixpoint each tick (v2.1); a WIRE_SIGNAL action injects into its chunk's
+  network. Shelter score = fraction of 14 escape rays blocked within 4 m
+  — survival pressure with real geometry behind it.
+
+## v2.1 upgrades
+
+- **Per-voxel signal networks** (`sim/chunk_world.c`): sensors emit when an
+  entity is near, wires/actuators conduct across chunk boundaries to a
+  fixpoint, doors open only when a neighbouring conductor is powered.
+  The field is derived state (recomputed each tick; excluded from hashes
+  and hot-state), and shared CoW pages are cloned before stamping.
+  C-tested end-to-end: sensor→wire→door opens, removing sensor shuts it.
+- **Greedy-meshed GLB export**: coplanar same-material faces merge into
+  maximal rectangles — starter world exports at **13.4 KB / 300 vertices**
+  (naive cube-per-voxel was ~1 MB / ~24k vertices).
+- **`NW_TOOL_ROTATE` (7)**: quarter-turns the held (or nearest) block —
+  elongated welded compounds can now span gaps along either axis.
+- **Replay auditing**: `nexus_world_replay_verify()` re-simulates a
+  flight-recorder file under its recorded config fingerprint
+  (substeps/entity/chunk caps now stored in the file) and compares
+  hashes; exposed in Python as `replay_verify()` and as the MCP
+  `audit_replay` tool.
+- **SHM from Python**: `world.publish_shm(name)` / `read_shm_snapshot(name)`
+  round-trip the seqlock snapshot bus (tick/hash/occ/proprio/telemetry)
+  for external viewers and trainers.
+- Test gate grew from 54 → **64 C checks**, all passing.
 
 ## Performance (measured)
 
@@ -158,7 +182,7 @@ free for the PyTorch world model / policy.
 ## Tests
 
 ```sh
-make test                          # C: 54 checks (determinism kernel gate)
+make test                          # C: 64 checks (determinism kernel gate)
 ./build/bench_throughput           # budgets above, live
 python3 tests/test_python_smoke.py # ctypes/NumPy, batch, gate, GLB, WAL, MCP
 ```
@@ -180,10 +204,10 @@ All five milestones from the design are implemented:
 - [x] **M4 Embodied loop & world model** — `world_model.py` (NumPy + PyTorch latent), `mcp_adapter.py`, GLB checkpoints, flight-recorder replays
 
 Honest limitations to know about: dynamics are axis-aligned boxes (no
-free rotation integration — compound bodies use union AABBs); stress is
-a game-scale load model, not FEM; signal propagation is chunk-scoped,
-not per-wire-tile logic; determinism hashes are guaranteed per-platform
-(same compiler/flags), which is exactly what fork/replay audits need.
+free rotation integration — compound bodies use union AABBs, and the
+ROTATE tool is a discrete quarter-turn); stress is a game-scale load
+model, not FEM; determinism hashes are guaranteed per-platform (same
+compiler/flags), which is exactly what fork/replay audits need.
 
 ## Repo layout
 

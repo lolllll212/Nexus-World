@@ -294,6 +294,7 @@ void nw_physics_tick(NexusWorld *w, const NexusAction *act, float dt)
     w->signal_current = act->signal_out ? (float)act->signal_out : 0.0f;
     if (w->signal_sticky > 0.0f && act->tool_op == NW_TOOL_WIRE_SIGNAL)
         w->signal_current = w->signal_sticky;
+    nw_update_signals(w); /* refresh sensor/wire/door field for this tick */
     ke0 = nw_kinetic_energy(w);
     for (s = 0; s < subs; s++)
         physics_substep(w, act, h);
@@ -539,6 +540,30 @@ static void tool_repair(NexusWorld *w)
     w->energy_used += 1.0f;
 }
 
+static void tool_rotate(NexusWorld *w)
+{
+    /* Yaw-only quarter-turn of the held block (or the nearest block):
+     * swaps X/Z half-extents so elongated compounds can be re-oriented
+     * to span gaps in either axis. Wake the body after the turn. */
+    NwEntity *e = NULL;
+    float tmp;
+    if (w->has_held) {
+        int32_t idx = nw_entity_index_by_id(w, w->held_id);
+        if (idx >= 0) e = &w->entities[idx];
+    }
+    if (!e) {
+        int32_t idx = nearest_entity(w, w->entities[0].pos, 3.5f, 1);
+        if (idx >= 0) e = &w->entities[idx];
+    }
+    if (!e) return;
+    tmp = e->half[0]; e->half[0] = e->half[2]; e->half[2] = tmp;
+    e->yaw += 1.5707963f;
+    if (e->yaw > 3.14159265f) e->yaw -= 6.2831853f;
+    e->flags &= ~NW_FLAG_SLEEPING;
+    e->sleep_ticks = 0;
+    w->energy_used += 1.0f;
+}
+
 void nw_exec_tool(NexusWorld *w, const NexusAction *act)
 {
     if (!w->entity_count) return;
@@ -549,6 +574,7 @@ void nw_exec_tool(NexusWorld *w, const NexusAction *act)
     case NW_TOOL_WELD_MERGE:    tool_weld(w); break;
     case NW_TOOL_WIRE_SIGNAL:   tool_wire(w, act); break;
     case NW_TOOL_REPAIR_STRESS: tool_repair(w); break;
+    case NW_TOOL_ROTATE:        tool_rotate(w); break;
     default: break;
     }
 }

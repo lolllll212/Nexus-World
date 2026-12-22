@@ -75,6 +75,96 @@ static void mb_cube(MeshBuilder *m, const float c[3], const float h[3], const fl
     }
 }
 
+/* Greedy meshing: merge coplanar same-material voxel faces into maximal
+ * rectangles (per chunk, per axis). A flat 16x16 floor layer goes from
+ * 256 cubes (6144 verts) to 24 verts; the starter world's export shrinks
+ * by roughly an order of magnitude. */
+static void mb_quad(MeshBuilder *m, int axis, float sign, float plane,
+                    float u0, float u1, float v0, float v1, const float rgb[3])
+{
+    int u = (axis + 1) % 3, v = (axis + 2) % 3;
+    uint32_t base = (uint32_t)m->nv;
+    int k;
+    if (m->nv > 24u * 20000u) return; /* export cap, same order as before */
+    for (k = 0; k < 4; k++) {
+        float p[3], n[3] = {0.0f, 0.0f, 0.0f};
+        float du = (k == 1 || k == 2) ? u1 : u0;
+        float dv = (k >= 2) ? v1 : v0;
+        p[axis] = plane; p[u] = du; p[v] = dv;
+        n[axis] = sign;
+        mb_push_vert(m, p, n, rgb);
+    }
+    if (sign > 0.0f) {
+        mb_push_idx(m, base); mb_push_idx(m, base+1); mb_push_idx(m, base+2);
+        mb_push_idx(m, base); mb_push_idx(m, base+2); mb_push_idx(m, base+3);
+    } else {
+        mb_push_idx(m, base); mb_push_idx(m, base+2); mb_push_idx(m, base+1);
+        mb_push_idx(m, base); mb_push_idx(m, base+3); mb_push_idx(m, base+2);
+    }
+}
+
+static void greedy_chunk(const NexusWorld *w, const NwChunk *c, MeshBuilder *m)
+{
+    int axis, si, s, p, q;
+    for (axis = 0; axis < 3; axis++) {
+        int u = (axis + 1) % 3, v = (axis + 2) % 3;
+        for (si = 0; si < 2; si++) {
+            float sign = si == 0 ? 1.0f : -1.0f;
+            for (s = 0; s < 16; s++) {
+                int mask[16][16];
+                uint8_t seen[16][16];
+                memset(seen, 0, sizeof(seen));
+                for (q = 0; q < 16; q++)
+                for (p = 0; p < 16; p++) {
+                    int cell[3], mat;
+                    int32_t wx, wy, wz, nx, ny, nz;
+                    int wcell[3];
+                    cell[axis] = s; cell[u] = p; cell[v] = q;
+                    mat = c->vox[cell[0] + 16 * cell[2] + 256 * cell[1]];
+                    mask[p][q] = 0;
+                    if (!mat) continue;
+                    wcell[0] = c->c[0] * 16 + cell[0];
+                    wcell[1] = c->c[1] * 16 + cell[1];
+                    wcell[2] = c->c[2] * 16 + cell[2];
+                    wx = wcell[0]; wy = wcell[1]; wz = wcell[2];
+                    if (!nw_voxel_solid(w, wx, wy, wz)) continue;
+                    nx = wx + (axis == 0 ? (int)sign : 0);
+                    ny = wy + (axis == 1 ? (int)sign : 0);
+                    nz = wz + (axis == 2 ? (int)sign : 0);
+                    if (!nw_voxel_solid(w, nx, ny, nz)) mask[p][q] = mat;
+                }
+                for (q = 0; q < 16; q++)
+                for (p = 0; p < 16; p++) {
+                    int mat = mask[p][q];
+                    int p1, q1, pp, qq;
+                    float rgb[3], plane, ou, ov;
+                    if (!mat || seen[p][q]) continue;
+                    p1 = p;
+                    while (p1 + 1 < 16 && mask[p1 + 1][q] == mat && !seen[p1 + 1][q]) p1++;
+                    q1 = q;
+                    for (;;) {
+                        int ok = 1;
+                        if (q1 + 1 >= 16) break;
+                        for (pp = p; pp <= p1; pp++)
+                            if (mask[pp][q1 + 1] != mat || seen[pp][q1 + 1]) { ok = 0; break; }
+                        if (!ok) break;
+                        q1++;
+                    }
+                    for (qq = q; qq <= q1; qq++)
+                        for (pp = p; pp <= p1; pp++) seen[pp][qq] = 1;
+                    nw_mat_color((uint32_t)mat, rgb);
+                    plane = (float)(c->c[axis] * 16 + s) + (sign > 0.0f ? 1.0f : 0.0f);
+                    ou = (float)(c->c[u] * 16);
+                    ov = (float)(c->c[v] * 16);
+                    mb_quad(m, axis, sign, plane,
+                            ou + (float)p, ou + (float)(p1 + 1),
+                            ov + (float)q, ov + (float)(q1 + 1), rgb);
+                }
+            }
+        }
+    }
+}
+
 static void put_u32le(FILE *f, uint32_t v) { fwrite(&v, 4, 1, f); }
 static void put_u32le_buf(uint8_t *p, uint32_t v) { memcpy(p, &v, 4); }
 
@@ -92,25 +182,10 @@ NwStatus nexus_world_export_glb(const NexusWorld *w, const char *path)
     NexusWorld *mw = (NexusWorld *)w;
     if (!w || !path) return NW_ERR_INVALID_ARG;
     memset(&m, 0, sizeof(m));
-    /* voxels */
-    for (i = 0; i < w->chunk_count && cubes < kMaxCubes; i++) {
-        const NwChunk *c = w->chunks[i];
-        int lx, ly, lz;
-        for (ly = 0; ly < 16 && cubes < kMaxCubes; ly++)
-        for (lz = 0; lz < 16 && cubes < kMaxCubes; lz++)
-        for (lx = 0; lx < 16; lx++) {
-            int mat = c->vox[lx + 16 * lz + 256 * ly];
-            float ctr[3], half[3] = {0.5f, 0.5f, 0.5f}, rgb[3];
-            if (!mat) continue;
-            ctr[0] = (float)(c->c[0] * 16 + lx) + 0.5f;
-            ctr[1] = (float)(c->c[1] * 16 + ly) + 0.5f;
-            ctr[2] = (float)(c->c[2] * 16 + lz) + 0.5f;
-            nw_mat_color((uint32_t)mat, rgb);
-            mb_cube(&m, ctr, half, rgb);
-            cubes++;
-            if (cubes >= kMaxCubes) break;
-        }
-    }
+    /* voxels: greedy meshing (coplanar faces merged into rectangles) */
+    for (i = 0; i < w->chunk_count; i++)
+        greedy_chunk(w, w->chunks[i], &m);
+    cubes = m.nv / 4;
     /* entities (agent in white) */
     for (i = 0; i < w->entity_count && cubes < kMaxCubes; i++) {
         const NwEntity *e = &w->entities[i];

@@ -135,6 +135,7 @@ int nw_world_init_scene(NexusWorld *w, uint32_t seed)
         float jz = -4.0f + nw_rng_float(w) * 3.0f;
         place_block(w, NW_MAT_METAL, jx, 0.5f, jz);
     }
+    nw_update_signals(w);
     nw_update_stress(w);
     (void)nw_compute_enclosure(w);
     return 0;
