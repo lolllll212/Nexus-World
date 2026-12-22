@@ -1,0 +1,124 @@
+[gd_scene load_steps=2 format=3]
+
+[ext_resource type="Script" path="res://scripts/main.gd" id="1_main"]
+
+[node name="Main" type="Control"]
+layout_mode = 3
+anchors_preset = 15
+anchor_right = 1.0
+anchor_bottom = 1.0
+grow_horizontal = 2
+grow_vertical = 2
+script = ExtResource("1_main")
+
+[node name="Margin" type="MarginContainer" parent="."]
+layout_mode = 1
+anchors_preset = 15
+anchor_right = 1.0
+anchor_bottom = 1.0
+grow_horizontal = 2
+grow_vertical = 2
+theme_override_constants/margin_left = 8
+theme_override_constants/margin_right = 8
+theme_override_constants/margin_top = 6
+theme_override_constants/margin_bottom = 6
+
+[node name="RootVBox" type="VBoxContainer" parent="Margin"]
+layout_mode = 2
+theme_override_constants/separation = 6
+
+[node name="TopBarPanel" type="PanelContainer" parent="Margin/RootVBox"]
+layout_mode = 2
+
+[node name="TopBar" type="HBoxContainer" parent="Margin/RootVBox/TopBarPanel"]
+unique_name_in_owner = true
+layout_mode = 2
+theme_override_constants/separation = 8
+
+[node name="MainRow" type="HBoxContainer" parent="Margin/RootVBox"]
+layout_mode = 2
+size_flags_vertical = 3
+theme_override_constants/separation = 8
+
+[node name="LeftPanel" type="PanelContainer" parent="Margin/RootVBox/MainRow"]
+custom_minimum_size = Vector2(324, 0)
+layout_mode = 2
+
+[node name="LeftScroll" type="ScrollContainer" parent="Margin/RootVBox/MainRow/LeftPanel"]
+layout_mode = 2
+horizontal_scroll_mode = 0
+
+[node name="LeftBox" type="VBoxContainer" parent="Margin/RootVBox/MainRow/LeftPanel/LeftScroll"]
+unique_name_in_owner = true
+custom_minimum_size = Vector2(304, 0)
+layout_mode = 2
+size_flags_horizontal = 3
+theme_override_constants/separation = 6
+
+[node name="StageContainer" type="SubViewportContainer" parent="Margin/RootVBox/MainRow"]
+unique_name_in_owner = true
+custom_minimum_size = Vector2(320, 240)
+layout_mode = 2
+size_flags_horizontal = 3
+size_flags_vertical = 3
+mouse_filter = 0
+
+[node name="StageViewport" type="SubViewport" parent="Margin/RootVBox/MainRow/StageContainer"]
+unique_name_in_owner = true
+size = Vector2i(800, 600)
+render_target_update_mode = 4
+
+[node name="RightPanel" type="PanelContainer" parent="Margin/RootVBox/MainRow"]
+custom_minimum_size = Vector2(300, 0)
+layout_mode = 2
+
+[node name="RightBox" type="VBoxContainer" parent="Margin/RootVBox/MainRow/RightPanel"]
+unique_name_in_owner = true
+layout_mode = 2
+theme_override_constants/separation = 6
+
+[node name="HierarchyLabel" type="Label" parent="Margin/RootVBox/MainRow/RightPanel/RightBox"]
+layout_mode = 2
+theme_override_font_sizes/font_size = 16
+text = "Hierarchy"
+
+[node name="HierarchyTree" type="Tree" parent="Margin/RootVBox/MainRow/RightPanel/RightBox"]
+unique_name_in_owner = true
+custom_minimum_size = Vector2(0, 150)
+layout_mode = 2
+size_flags_vertical = 3
+hide_root = true
+
+[node name="RightTabs" type="TabContainer" parent="Margin/RootVBox/MainRow/RightPanel/RightBox"]
+layout_mode = 2
+size_flags_vertical = 3
+
+[node name="Inspector" type="VBoxContainer" parent="Margin/RootVBox/MainRow/RightPanel/RightBox/RightTabs"]
+layout_mode = 2
+
+[node name="InspectorScroll" type="ScrollContainer" parent="Margin/RootVBox/MainRow/RightPanel/RightBox/RightTabs/Inspector"]
+layout_mode = 2
+size_flags_vertical = 3
+horizontal_scroll_mode = 0
+
+[node name="InspectorBox" type="VBoxContainer" parent="Margin/RootVBox/MainRow/RightPanel/RightBox/RightTabs/Inspector/InspectorScroll"]
+unique_name_in_owner = true
+custom_minimum_size = Vector2(280, 0)
+layout_mode = 2
+size_flags_horizontal = 3
+theme_override_constants/separation = 4
+
+[node name="Nexus" type="VBoxContainer" parent="Margin/RootVBox/MainRow/RightPanel/RightBox/RightTabs"]
+layout_mode = 2
+
+[node name="NexusScroll" type="ScrollContainer" parent="Margin/RootVBox/MainRow/RightPanel/RightBox/RightTabs/Nexus"]
+layout_mode = 2
+size_flags_vertical = 3
+horizontal_scroll_mode = 0
+
+[node name="NexusBox" type="VBoxContainer" parent="Margin/RootVBox/MainRow/RightPanel/RightBox/RightTabs/Nexus/NexusScroll"]
+unique_name_in_owner = true
+custom_minimum_size = Vector2(280, 0)
+layout_mode = 2
+size_flags_horizontal = 3
+theme_override_constants/separation = 6

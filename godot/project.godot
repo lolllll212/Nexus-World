@@ -2,26 +2,34 @@
 ; It's best edited using the editor UI and not directly,
 ; since the parameters that go here are not all obvious.
 ;
-; Nexus-World Godot UI — open this project in Godot 4.x, run
-; python3 python/godot_bridge.py first, then press Play.
+; Nexus-World Godot "AI Virtual Lab" (v3.3) — open this project in
+; Godot 4.4+, run python3 python/godot_bridge.py first, then Play.
+; Main.tscn: docked panels around a SubViewportContainer stage
+; (Forward+ renderer; switch to Compatibility in Project Settings
+; if your GPU prefers it — the scene is light either way).
 
 config_version=5
 
 [application]
 
 config/name="Nexus World"
-config/description="Live Trunk viewer + object/prototype IDE for the nexus_world engine. Requires python/godot_bridge.py running on 127.0.0.1:31337."
-run/main_scene="res://main.tscn"
-config/features=PackedStringArray("4.3", "GL Compatibility")
+config/description="AI Virtual Lab for the nexus_world engine: live Trunk viewport, 2D/3D/4D editor objects, tech-component assemblies, prototype library, simulation sandbox. Requires python/godot_bridge.py on 127.0.0.1:31337."
+run/main_scene="res://Main.tscn"
+config/features=PackedStringArray("4.4", "Forward Plus")
 
 [display]
 
-window/size/viewport_width=1280
-window/size/viewport_height=800
+window/size/viewport_width=1440
+window/size/viewport_height=900
 window/stretch/mode="canvas_items"
 window/stretch/aspect="expand"
 
+[physics]
+
+common/physics_ticks_per_second=60
+
 [rendering]
 
-renderer/rendering_method="gl_compatibility"
+renderer/rendering_method="forward_plus"
 renderer/rendering_method.mobile="gl_compatibility"
+environment/defaults/default_clear_color=Color(0.05, 0.06, 0.09, 1)

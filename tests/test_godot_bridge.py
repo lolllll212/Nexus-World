@@ -68,6 +68,23 @@ def main():
 
             r = b.handle({"cmd": "bogus"})
             check(not r["ok"] and "error" in r, "unknown command returns error dict")
+
+            # AI blueprint channel: push -> poll (drains) -> result -> status
+            r = b.handle({"cmd": "ai_push",
+                          "blueprint": {"op": "assemble", "name": "Drone"}})
+            check(r["ok"] and r["queued"] == 1 and r["ai_queued"] == 1,
+                  "ai_push queues a blueprint")
+            r = b.handle({"cmd": "poll_ai"})
+            check(len(r["queue"]) == 1 and r["queue"][0]["name"] == "Drone"
+                  and r["ai_queued"] == 0, "poll_ai drains the queue")
+            r = b.handle({"cmd": "poll_ai"})
+            check(r["queue"] == [], "poll_ai empty after drain")
+            r = b.handle({"cmd": "ai_push", "blueprint": 42})
+            check(not r["ok"], "ai_push rejects a non-object blueprint")
+            r = b.handle({"cmd": "ai_result", "ok": True,
+                          "message": "built Drone", "objects": ["obj_1"]})
+            check(r["ai_result"]["message"] == "built Drone",
+                  "ai_result stored and echoed in status")
         finally:
             b.close()
 

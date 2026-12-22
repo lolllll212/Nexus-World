@@ -4,7 +4,7 @@
 calibrated for a Ryzen 5 7535HS / 16 GB DDR5 / RTX 3050 4 GB machine.*
 
 This report documents everything implemented in the repository from the
-first commit (`5489f33`, v1) through v3.2, the current HEAD of
+first commit (`5489f33`, v1) through v3.3, the current HEAD of
 `arena/bfe34841-nexus-world`.
 
 ---
@@ -183,7 +183,7 @@ All hashed, serialised and fork-copied. **86 C checks.**
   lookups/hits, raycasts, signal cells, stress supports) — the counters
   make the optimizations above directly measurable. **119 C checks.**
 
-### v3.2 — Godot UI (current HEAD)
+### v3.2 — Godot UI
 - **`godot/` project** (Godot 4.x): main scene whose UI is built in
   code — 3D viewport (world hot-reloaded from bridge-exported
   `world.glb` via `GLTFDocument`, orbit/follow camera), top status bar
@@ -208,6 +208,46 @@ All hashed, serialised and fork-copied. **86 C checks.**
   `tests/test_godot_bridge.py`; smoke covers the dispatch core.
   The Godot client itself requires Godot 4.x to run (not available in
   the CI sandbox — bridge side is fully tested here).
+
+### v3.3 — Godot AI virtual lab (6-phase upgrade, current HEAD)
+- **Lit stage (Phase 1):** Forward+ `SubViewportContainer`,
+  procedural sky, soft-shadow directional light, infinite-grid
+  shader floor (`shaders/infinite_grid.gdshader`, material
+  fallback), damped orbital camera rig (`camera_rig.gd`).
+  `project.godot` → `res://Main.tscn` (1440×900), superseding the
+  v3.2 Compatibility-renderer scene.
+- **Multi-dimensional objects (Phase 2):** 2D workplanes, 3D
+  primitives, imported GLBs, Nexus prototypes and 4D hyper-objects
+  (`hyper_object_4d.gd`: tesseract/5-cell/16-cell/hypersphere,
+  XY/XZ/XW/YZ/YW/ZW rotations, W-slice, perspective projection) —
+  unified `EditorObject` model, sphere-approx raycast picking,
+  ground-plane dragging.
+- **Inspector / hierarchy / validated JSON (Phase 3):**
+  `scene_serializer.gd` defines the `nexus_scene` v1.0 schema with
+  strict range/type validation; invalid AI scenes are rejected
+  with readable errors instead of crashing the stage. Undo/redo is
+  coalesced per interaction; snapping covers translation
+  (0.25/0.5/1 m) and rotation (15°/45°).
+- **Tech components + AI bridge (Phase 4):** seven composable
+  modules under `tech/` with schema-bound parameters; the Python
+  bridge grew `ai_push`/`poll_ai`/`ai_result`, and
+  `apply_prototype`/`save_prototype` now return `proto_cells` +
+  `proto_origin`. `blueprint_builder.gd` compiles structured
+  assemblies and natural-language designs (counts, sides, thrust
+  values, materials) into live objects with clamped parameters;
+  runtime GLTF import/export via `GLTFDocument`.
+- **SIMULATE + batch (Phase 5):** `sim_harness.gd` wraps objects
+  in physics bodies, runs components per tick, and reports
+  tilt/displacement/top-speed/energy/step metrics with snapshot
+  restore on exit; `batch_runner.gd` evaluates many designs
+  headless with fast-forwarded physics and writes
+  stable/moved/unstable verdicts.
+- **Verification (Phase 6):** C 119/119, Python smoke 54, bridge
+  17 checks (incl. AI queue/result + prototype cell payloads) —
+  all green in the sandbox. The Godot client itself was **not**
+  render-tested here (no Godot binary obtainable in the sandbox);
+  GDScript was written + reviewed blind, with null-guards on all
+  untrusted dictionary paths.
 
 ## 4. Determinism contract
 

@@ -155,6 +155,34 @@ newline-JSON): start the bridge, open `godot/project.godot`, press
 Play. Bridge dispatch + socket round-trip are covered by
 `tests/test_godot_bridge.py` and the Python smoke.
 
+## v3.3 — Godot AI virtual lab (`godot/`, 6-phase upgrade)
+
+The v3.2 UI grew into a full multi-dimensional lab (see
+`godot/README.md`): a lit Forward+ `SubViewport` stage (procedural
+sky, soft shadows, infinite-grid shader floor, damped orbital rig)
+editing dimension-tagged objects — 2D workplanes, 3D primitives,
+live-projected 4D hyper-objects (six rotation planes + W-slice),
+imported GLBs and Nexus voxel prototypes — with raycast picking,
+ground-plane dragging, snapped/coalesced undo-redo, a hierarchy
+tree and a schema-bound inspector. Seven composable tech
+components (thruster, hinge actuator, proximity sensor, logic
+gate, force-field emitter, energy conduit, PID stabilizer) run on
+real physics bodies in **SIMULATE** mode with snapshot metrics
+(tilt/displacement/speed/energy) and ×0.25–×20 time scale. Scenes
+serialize to a validated `nexus_scene` v1 JSON schema, and the
+bridge gained an **AI blueprint channel** (`ai_push` → `poll_ai`
+→ `ai_result`): structured assemblies or natural-language designs
+("four 600N thrusters wired to a PID") compile (params clamped to
+component schemas) into live objects, with presets (quadcopter,
+rover, station) and a headless batch runner
+(`scripts/batch_runner.gd`) that fast-forwards many designs and
+writes stable/moved/unstable verdicts. `apply_prototype` /
+`save_prototype` also return `proto_cells` + `proto_origin` so
+stamped prototypes register as editor objects. The Godot client
+needs Godot 4.x to run (unavailable in the CI sandbox — the bridge
+side is fully tested: 54 Python smoke + 17 bridge checks, C suite
+119/119).
+
 ## v3.1 upgrades — optimization & tuning
 
 - **Zero steady-state tick allocations:** per-world grow-once scratch

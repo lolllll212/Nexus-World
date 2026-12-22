@@ -123,6 +123,10 @@ class Bridge:
         self.day_frac = 0.3
         self._obs = None
         self._voxel_bound = False
+        # AI blueprint channel (v3.3): Nexus pushes assembly blueprints,
+        # the Godot UI polls and builds them, then reports results back.
+        self.ai_queue = []
+        self.last_ai_result = None
         self._reset(int(seed))
 
     # -- snapshot bookkeeping --------------------------------------------
@@ -183,6 +187,8 @@ class Bridge:
             "day_frac": self.day_frac,
             "substeps": self.substeps,
             "perf": self.world.perf_stats(),
+            "ai_result": self.last_ai_result,
+            "ai_queued": len(self.ai_queue),
         }
         if extra:
             out.update(extra)
@@ -313,6 +319,9 @@ class Bridge:
         if cmd == "apply_prototype":
             name = self._sanitize(req.get("name", "shelter"))
             cells, extra = self._proto_cells(name)
+            _pr = self._obs["proprio"] if self._obs else [0.0] * 48
+            origin = [math.floor(_pr[2]), math.floor(_pr[3] - 0.9),
+                      math.floor(_pr[4])]
             for dx, dy, dz, mat in cells:
                 self._stepped(make_action(tool_param=[dx, dy, dz, mat],
                                           tool_op=ne.TOOL_SCULPT_VOXEL))
@@ -321,7 +330,9 @@ class Bridge:
             self.revision += 1
             self._export_glb()
             return self._status(req_id, cmd, {"prototype": name,
-                                              "cells": len(cells)})
+                                              "cells": len(cells),
+                                              "proto_cells": cells,
+                                              "proto_origin": origin})
         if cmd == "save_prototype":
             name = self._sanitize(req.get("name", "prototype"))
             pr = self._obs["proprio"]
@@ -338,7 +349,9 @@ class Bridge:
             with open(path, "w", encoding="utf-8") as f:
                 json.dump({"name": name, "cells": cells}, f)
             return self._status(req_id, cmd, {"prototype": name,
-                                              "cells": len(cells)})
+                                              "cells": len(cells),
+                                              "proto_cells": cells,
+                                              "proto_origin": [fx, fy, fz]})
         if cmd == "delete_prototype":
             name = self._sanitize(req.get("name", ""))
             path = os.path.join(self.proto_dir, name + ".json")
@@ -350,6 +363,29 @@ class Bridge:
                 "builtins": sorted(builtin_prototypes().keys()),
                 "user": self._user_prototypes(),
             })
+        if cmd == "ai_push":
+            # Nexus (or any client) queues an assembly blueprint for the
+            # Godot UI to build. Blueprint is either structured JSON
+            # ({"op": "assemble", ...}) or {"text": "natural language"}.
+            bp = req.get("blueprint")
+            if not isinstance(bp, (dict, list)):
+                return self._status(req_id, cmd,
+                                    {"ok": False,
+                                     "error": "blueprint must be an object"})
+            self.ai_queue.append(bp)
+            return self._status(req_id, cmd, {"queued": len(self.ai_queue)})
+        if cmd == "poll_ai":
+            queue, self.ai_queue = self.ai_queue, []
+            return self._status(req_id, cmd, {"queue": queue})
+        if cmd == "ai_result":
+            # Godot reports the outcome of a blueprint build; Nexus can
+            # read it back from any subsequent status snapshot.
+            self.last_ai_result = {
+                "ok": bool(req.get("ok", False)),
+                "message": str(req.get("message", "")),
+                "objects": req.get("objects", []),
+            }
+            return self._status(req_id, cmd)
         raise ValueError("unknown cmd %r" % (cmd,))
 
     def close(self):
