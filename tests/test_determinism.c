@@ -736,6 +736,259 @@ int main(void)
         nexus_world_destroy(wn);
     }
 
+    /* Inventory loop (v3.0): sculpt -> collect -> proprio count + goal,
+     * place-from-inventory consumes, place-without-stock is a no-op. */
+    {
+        NexusWorld *wi = make_world(81);
+        NexusAction a;
+        NexusGoalDesc goal;
+        (void)nexus_world_reset(wi, 81, NW_OBS_FLAG_OCC_ONLY, obs);
+        memset(&a, 0, sizeof(a));
+        a.tool_op = NW_TOOL_SCULPT_VOXEL;
+        a.tool_param[0] = 1.0f; a.tool_param[3] = (float)NW_MAT_STONE;
+        (void)nexus_world_step(wi, &a, 1, NW_OBS_FLAG_OCC_ONLY, obs);
+        CHECK(occ_bit(obs, 1, 0, 0) == 1, "inventory trial stone sculpted");
+        memset(&goal, 0, sizeof(goal));
+        goal.term_count = 1;
+        goal.terms[0].op = NW_GOAL_INVENTORY_COUNT;
+        goal.terms[0].weight = 1.0f;
+        goal.terms[0].threshold = 1.0f;
+        (void)nexus_world_set_goal(wi, &goal);
+        memset(&a, 0, sizeof(a));
+        a.tool_op = NW_TOOL_COLLECT; a.tool_param[0] = 1.0f;
+        (void)nexus_world_step(wi, &a, 1, NW_OBS_FLAG_OCC_ONLY, obs);
+        printf("     inventory stone=%.0f done=%u\n", obs->proprio[25], obs->done_reason);
+        CHECK(obs->proprio[25] == 1.0f && !occ_bit(obs, 1, 0, 0),
+              "COLLECT harvests voxel into inventory channel");
+        CHECK(obs->done_reason == 1, "INVENTORY_COUNT goal completes on collect");
+        memset(&a, 0, sizeof(a));
+        a.tool_op = NW_TOOL_PLACE_INVENTORY;
+        a.tool_param[0] = 1.0f; a.tool_param[3] = (float)NW_MAT_STONE;
+        (void)nexus_world_step(wi, &a, 1, NW_OBS_FLAG_OCC_ONLY, obs);
+        CHECK(obs->proprio[25] == 0.0f && occ_bit(obs, 1, 0, 0) == 1,
+              "PLACE_INVENTORY consumes stock and rebuilds the voxel");
+        memset(&a, 0, sizeof(a));
+        a.tool_op = NW_TOOL_PLACE_INVENTORY;
+        a.tool_param[2] = 1.0f; a.tool_param[3] = (float)NW_MAT_WOOD;
+        (void)nexus_world_step(wi, &a, 1, NW_OBS_FLAG_OCC_ONLY, obs);
+        CHECK(!occ_bit(obs, 0, 0, 1), "PLACE_INVENTORY with no stock is a no-op");
+        nexus_world_destroy(wi);
+    }
+
+    /* Fire (v3.0): ignited wood spreads to leaf above (leaf burns out,
+     * wood still burning); fire next to the agent damages; water kills it. */
+    {
+        NexusWorld *wf = make_world(82);
+        NexusAction a;
+        float d0;
+        (void)nexus_world_reset(wf, 82, NW_OBS_FLAG_OCC_ONLY, obs);
+        memset(&a, 0, sizeof(a));
+        a.tool_op = NW_TOOL_SCULPT_VOXEL;
+        a.tool_param[0] = -2.0f; a.tool_param[1] = 0.0f; a.tool_param[2] = -2.0f;
+        a.tool_param[3] = (float)NW_MAT_WOOD;
+        (void)nexus_world_step(wf, &a, 1, NW_OBS_FLAG_OCC_ONLY, obs);
+        memset(&a, 0, sizeof(a));
+        a.tool_op = NW_TOOL_SCULPT_VOXEL;
+        a.tool_param[0] = -2.0f; a.tool_param[1] = 1.0f; a.tool_param[2] = -2.0f;
+        a.tool_param[3] = (float)NW_MAT_LEAF;
+        (void)nexus_world_step(wf, &a, 1, NW_OBS_FLAG_OCC_ONLY, obs);
+        memset(&a, 0, sizeof(a));
+        a.tool_op = NW_TOOL_IGNITE;
+        a.tool_param[0] = -2.0f; a.tool_param[2] = -2.0f;
+        (void)nexus_world_step(wf, &a, 1, NW_OBS_FLAG_OCC_ONLY, obs);
+        for (t = 0; t < 90; t++) {
+            memset(&a, 0, sizeof(a));
+            (void)nexus_world_step(wf, &a, 1, NW_OBS_FLAG_OCC_ONLY, obs);
+        }
+        printf("     fire: leaf_bit=%d wood_bit=%d burning_cells=%.0f\n",
+               occ_bit(obs, -2, 1, -2), occ_bit(obs, -2, 0, -2), obs->proprio[40]);
+        CHECK(!occ_bit(obs, -2, 1, -2), "fire spreads to leaf and leaf burns out");
+        CHECK(occ_bit(obs, -2, 0, -2) == 1 && obs->proprio[40] >= 1.0f,
+              "ignited wood keeps burning after leaf is gone");
+        nexus_world_destroy(wf);
+        /* damage + extinguish twin */
+        wf = make_world(82);
+        (void)nexus_world_reset(wf, 82, NW_OBS_FLAG_OCC_ONLY, obs);
+        memset(&a, 0, sizeof(a));
+        a.tool_op = NW_TOOL_SCULPT_VOXEL;
+        a.tool_param[0] = 1.0f; a.tool_param[3] = (float)NW_MAT_WOOD;
+        (void)nexus_world_step(wf, &a, 1, NW_OBS_FLAG_OCC_ONLY, obs);
+        memset(&a, 0, sizeof(a));
+        a.tool_op = NW_TOOL_IGNITE; a.tool_param[0] = 1.0f;
+        (void)nexus_world_step(wf, &a, 1, NW_OBS_FLAG_OCC_ONLY, obs);
+        for (t = 0; t < 4; t++) {
+            memset(&a, 0, sizeof(a));
+            (void)nexus_world_step(wf, &a, 1, NW_OBS_FLAG_OCC_ONLY, obs);
+        }
+        d0 = obs->proprio[23];
+        CHECK(d0 >= 1.0f, "adjacent fire damages the agent like hazard");
+        memset(&a, 0, sizeof(a));
+        a.tool_op = NW_TOOL_SCULPT_VOXEL;
+        a.tool_param[0] = 1.0f; a.tool_param[1] = 1.0f;
+        a.tool_param[3] = (float)NW_MAT_WATER;
+        (void)nexus_world_step(wf, &a, 1, NW_OBS_FLAG_OCC_ONLY, obs);
+        CHECK(!occ_bit(obs, 1, 0, 0),
+              "water dropped on a fire extinguishes it");
+        for (t = 0; t < 10; t++) {
+            memset(&a, 0, sizeof(a));
+            (void)nexus_world_step(wf, &a, 1, NW_OBS_FLAG_OCC_ONLY, obs);
+        }
+        CHECK(obs->proprio[23] == d0, "damage stops once the fire is out");
+        nexus_world_destroy(wf);
+    }
+
+    /* Weather (v3.0): rain pools on the ground, snow piles up, storm
+     * lightning flashes eventually; proprio weather channels report. */
+    {
+        int wx, wz, cnt;
+        uint64_t wh;
+        NexusWorld *ww3;
+        NexusAction a;
+        for (wz = 0; wz < 2; wz++) { /* 0=rain control pair handled below */
+            (void)wz;
+            break;
+        }
+        ww3 = make_world(83);
+        (void)nexus_world_reset(ww3, 83, NW_OBS_FLAG_OCC_ONLY, obs);
+        for (t = 0; t < 120; t++) {
+            memset(&a, 0, sizeof(a));
+            (void)nexus_world_step(ww3, &a, 1, NW_OBS_FLAG_OCC_ONLY, obs);
+        }
+        wh = nexus_world_state_hash(ww3);
+        nexus_world_destroy(ww3);
+        ww3 = make_world(83);
+        (void)nexus_world_reset(ww3, 83, NW_OBS_FLAG_OCC_ONLY, obs);
+        CHECK(nexus_world_set_weather(ww3, NW_WEATHER_RAIN, 1.0f) == NW_OK, "set_weather rain ok");
+        for (t = 0; t < 120; t++) {
+            memset(&a, 0, sizeof(a));
+            (void)nexus_world_step(ww3, &a, 1, NW_OBS_FLAG_OCC_ONLY, obs);
+        }
+        cnt = 0;
+        for (wz = -8; wz <= -5; wz++)
+            for (wx = 2; wx <= 7; wx++)
+                if (occ_bit(obs, wx, 0, wz)) cnt++;
+        printf("     rain: ground cells in dry region=%d weather=%.0f\n", cnt, obs->proprio[37]);
+        CHECK(cnt > 0, "rain falls and pools on the ground");
+        CHECK(obs->proprio[37] == (float)NW_WEATHER_RAIN && obs->proprio[38] == 1.0f,
+              "proprio reports weather enum + intensity");
+        CHECK(nexus_world_state_hash(ww3) != wh, "rainy world diverges from clear control");
+        nexus_world_destroy(ww3);
+        /* snow */
+        ww3 = make_world(83);
+        (void)nexus_world_reset(ww3, 83, NW_OBS_FLAG_OCC_ONLY, obs);
+        (void)nexus_world_set_weather(ww3, NW_WEATHER_SNOW, 1.0f);
+        for (t = 0; t < 120; t++) {
+            memset(&a, 0, sizeof(a));
+            (void)nexus_world_step(ww3, &a, 1, NW_OBS_FLAG_OCC_ONLY, obs);
+        }
+        cnt = 0;
+        for (wz = -8; wz <= -5; wz++)
+            for (wx = 2; wx <= 7; wx++)
+                if (occ_bit(obs, wx, 0, wz)) cnt++;
+        printf("     snow: ground cells in dry region=%d\n", cnt);
+        CHECK(cnt > 0, "snow falls and piles up on the ground");
+        nexus_world_destroy(ww3);
+        /* storm lightning */
+        ww3 = make_world(84);
+        (void)nexus_world_reset(ww3, 84, NW_OBS_FLAG_OCC_ONLY, obs);
+        (void)nexus_world_set_weather(ww3, NW_WEATHER_STORM, 1.0f);
+        {
+            int saw = 0;
+            for (t = 0; t < 600 && !saw; t++) {
+                memset(&a, 0, sizeof(a));
+                (void)nexus_world_step(ww3, &a, 1, NW_OBS_FLAG_OCC_ONLY, obs);
+                if (obs->telemetry[15] > 0.0f) saw = 1;
+            }
+            printf("     storm: lightning saw=%d at tick %u\n", saw, (unsigned)t);
+            CHECK(saw, "storm produces lightning flashes");
+        }
+        nexus_world_destroy(ww3);
+    }
+
+    /* Creature (v3.0): spawns, reports in proprio, wanders off its cell. */
+    {
+        NexusWorld *wc = make_world(85);
+        NexusAction a;
+        double cx0 = 0, cz0 = 0, cx1 = 0, cz1 = 0;
+        int n0 = 0, n1 = 0, x, z;
+        (void)nexus_world_reset(wc, 85, NW_OBS_FLAG_OCC_ONLY, obs);
+        memset(&a, 0, sizeof(a));
+        a.tool_op = NW_TOOL_SPAWN_CREATURE;
+        a.tool_param[0] = -2.0f; a.tool_param[2] = -8.0f;
+        (void)nexus_world_step(wc, &a, 1, NW_OBS_FLAG_OCC_ONLY, obs);
+        CHECK(obs->proprio[39] == 1.0f, "spawned creature counted in proprio");
+        /* centroid of ground-plane bits excluding the known starter set */
+        for (z = -8; z < 8; z++)
+            for (x = -8; x < 8; x++) {
+                if ((x == 0 && z == 2) || (x == 1 && z == 2) || (x == 0 && z == 3) ||
+                    (x == -3 && z == 3) || (x == 4 && z == 2) || (x == 4 && z == 3) ||
+                    (x == -6 && z == -2))
+                    continue;
+                if (occ_bit(obs, x, 0, z)) { cx0 += x; cz0 += z; n0++; }
+            }
+        if (n0) { cx0 /= n0; cz0 /= n0; }
+        for (t = 0; t < 120; t++) {
+            memset(&a, 0, sizeof(a));
+            (void)nexus_world_step(wc, &a, 1, NW_OBS_FLAG_OCC_ONLY, obs);
+        }
+        for (z = -8; z < 8; z++)
+            for (x = -8; x < 8; x++) {
+                if ((x == 0 && z == 2) || (x == 1 && z == 2) || (x == 0 && z == 3) ||
+                    (x == -3 && z == 3) || (x == 4 && z == 2) || (x == 4 && z == 3) ||
+                    (x == -6 && z == -2))
+                    continue;
+                if (occ_bit(obs, x, 0, z)) { cx1 += x; cz1 += z; n1++; }
+            }
+        if (n1) { cx1 /= n1; cz1 /= n1; }
+        printf("     creature: centroid (%.1f,%.1f)->(%.1f,%.1f) cells %d->%d\n",
+               cx0, cz0, cx1, cz1, n0, n1);
+        CHECK(n0 > 0 && (cx0 != cx1 || cz0 != cz1),
+              "creature wanders away from its spawn cell");
+        nexus_world_destroy(wc);
+    }
+
+    /* Structures (v3.0): same seed reproduces, different seed diverges,
+     * and structures change the terrain-only world. */
+    {
+        uint64_t sh1, sh2, sh3, sh0;
+        NexusWorld *ws;
+        NexusAction a;
+        ws = make_world(86);
+        (void)nexus_world_reset(ws, 86, NW_OBS_FLAG_OCC_ONLY, obs);
+        (void)nexus_world_gen_terrain(ws, 555u, 3u);
+        memset(&a, 0, sizeof(a));
+        (void)nexus_world_step(ws, &a, 1, NW_OBS_FLAG_OCC_ONLY, obs);
+        sh0 = nexus_world_state_hash(ws);
+        nexus_world_destroy(ws);
+        ws = make_world(86);
+        (void)nexus_world_reset(ws, 86, NW_OBS_FLAG_OCC_ONLY, obs);
+        (void)nexus_world_gen_terrain(ws, 555u, 3u);
+        CHECK(nexus_world_gen_structures(ws, 777u) == NW_OK, "gen_structures ok");
+        memset(&a, 0, sizeof(a));
+        (void)nexus_world_step(ws, &a, 1, NW_OBS_FLAG_OCC_ONLY, obs);
+        sh1 = nexus_world_state_hash(ws);
+        CHECK(sh1 != sh0, "structures change the terrain world");
+        nexus_world_destroy(ws);
+        ws = make_world(86);
+        (void)nexus_world_reset(ws, 86, NW_OBS_FLAG_OCC_ONLY, obs);
+        (void)nexus_world_gen_terrain(ws, 555u, 3u);
+        (void)nexus_world_gen_structures(ws, 777u);
+        memset(&a, 0, sizeof(a));
+        (void)nexus_world_step(ws, &a, 1, NW_OBS_FLAG_OCC_ONLY, obs);
+        sh2 = nexus_world_state_hash(ws);
+        CHECK(sh2 == sh1, "same structure seed reproduces identical hash");
+        nexus_world_destroy(ws);
+        ws = make_world(86);
+        (void)nexus_world_reset(ws, 86, NW_OBS_FLAG_OCC_ONLY, obs);
+        (void)nexus_world_gen_terrain(ws, 555u, 3u);
+        (void)nexus_world_gen_structures(ws, 778u);
+        memset(&a, 0, sizeof(a));
+        (void)nexus_world_step(ws, &a, 1, NW_OBS_FLAG_OCC_ONLY, obs);
+        sh3 = nexus_world_state_hash(ws);
+        CHECK(sh3 != sh1, "different structure seed diverges");
+        nexus_world_destroy(ws);
+    }
+
     /* Stress fracture: a tall wood tower must crush its base eventually.
      * Spawn 14 wood blocks stacked at one spot via repeated spawn+lifts. */
     {

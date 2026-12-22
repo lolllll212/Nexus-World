@@ -4,35 +4,40 @@
  */
 #include "../internal.h"
 
-static const float kDensity[NW_MAT_WATER + 1] = {
-    0.0f, 45.0f, 12.0f, 70.0f, 8.0f, 10.0f, 25.0f, 15.0f, 30.0f, 0.0f
+static const float kDensity[NW_MAT_SNOW + 1] = {
+    0.0f, 45.0f, 12.0f, 70.0f, 8.0f, 10.0f, 25.0f, 15.0f, 30.0f, 0.0f,
+    0.0f, 4.0f, 6.0f
 };
 /* kg-force per m^2 of supported footprint at stress ratio 1.0 */
-static const float kYield[NW_MAT_WATER + 1] = {
-    1e30f, 400.0f, 120.0f, 800.0f, 10.0f, 40.0f, 150.0f, 30.0f, 5.0f, 0.0f
+static const float kYield[NW_MAT_SNOW + 1] = {
+    1e30f, 400.0f, 120.0f, 800.0f, 10.0f, 40.0f, 150.0f, 30.0f, 5.0f, 0.0f,
+    1e30f, 25.0f, 20.0f
 };
-static const float kAfford[NW_MAT_WATER + 1] = {
-    0.0f, 6.0f, 10.0f, 4.0f, 14.0f, 12.0f, 8.0f, 7.0f, 15.0f, 13.0f
+static const float kAfford[NW_MAT_SNOW + 1] = {
+    0.0f, 6.0f, 10.0f, 4.0f, 14.0f, 12.0f, 8.0f, 7.0f, 15.0f, 13.0f,
+    15.0f, 2.0f, 1.0f
 };
 /* coefficient of restitution for landing impacts (v2.2) */
-static const float kRestitution[NW_MAT_WATER + 1] = {
-    0.0f, 0.15f, 0.05f, 0.25f, 0.0f, 0.0f, 0.1f, 0.1f, 0.0f, 0.0f
+static const float kRestitution[NW_MAT_SNOW + 1] = {
+    0.0f, 0.15f, 0.05f, 0.25f, 0.0f, 0.0f, 0.1f, 0.1f, 0.0f, 0.0f,
+    0.0f, 0.0f, 0.0f
 };
-static const float kColor[NW_MAT_WATER + 1][3] = {
+static const float kColor[NW_MAT_SNOW + 1][3] = {
     {0, 0, 0}, {0.45f, 0.45f, 0.48f}, {0.72f, 0.5f, 0.25f},
     {0.55f, 0.6f, 0.7f}, {1.0f, 0.85f, 0.2f}, {0.2f, 0.9f, 0.9f},
     {0.9f, 0.35f, 0.2f}, {0.4f, 0.8f, 0.3f}, {1.0f, 0.45f, 0.05f},
-    {0.2f, 0.4f, 1.0f}
+    {0.2f, 0.4f, 1.0f}, {1.0f, 0.55f, 0.1f}, {0.25f, 0.6f, 0.25f},
+    {0.95f, 0.97f, 1.0f}
 };
 
-float nw_mat_density(uint32_t mat)   { return mat <= NW_MAT_WATER ? kDensity[mat] : 20.0f; }
-float nw_mat_yield(uint32_t mat)     { return mat <= NW_MAT_WATER ? kYield[mat] : 100.0f; }
-float nw_mat_affordance(uint32_t mat){ return mat <= NW_MAT_WATER ? kAfford[mat] : 5.0f; }
-float nw_mat_restitution(uint32_t mat){ return mat <= NW_MAT_WATER ? kRestitution[mat] : 0.0f; }
+float nw_mat_density(uint32_t mat)   { return mat <= NW_MAT_SNOW ? kDensity[mat] : 20.0f; }
+float nw_mat_yield(uint32_t mat)     { return mat <= NW_MAT_SNOW ? kYield[mat] : 100.0f; }
+float nw_mat_affordance(uint32_t mat){ return mat <= NW_MAT_SNOW ? kAfford[mat] : 5.0f; }
+float nw_mat_restitution(uint32_t mat){ return mat <= NW_MAT_SNOW ? kRestitution[mat] : 0.0f; }
 void nw_mat_color(uint32_t mat, float rgb[3])
 {
     int k;
-    if (mat > NW_MAT_WATER) mat = NW_MAT_WOOD;
+    if (mat > NW_MAT_SNOW) mat = NW_MAT_WOOD;
     for (k = 0; k < 3; k++) rgb[k] = kColor[mat][k];
 }
 
@@ -96,11 +101,20 @@ int nw_voxel_set(NexusWorld *w, int32_t x, int32_t y, int32_t z, uint32_t mat)
     if (!c) return 0;
     lx = local16(x); ly = local16(y); lz = local16(z);
     idx = (size_t)(lx + 16 * lz + 256 * ly);
-    if (mat > NW_MAT_WATER) mat = NW_MAT_WOOD;
+    if (mat > NW_MAT_SNOW) mat = NW_MAT_WOOD;
     {
         uint8_t oldm = c->vox[idx];
         if (oldm == NW_MAT_WATER && mat != NW_MAT_WATER && c->water_count) c->water_count--;
         if (mat == NW_MAT_WATER && oldm != NW_MAT_WATER) c->water_count++;
+        if (oldm == NW_MAT_SNOW && mat != NW_MAT_SNOW && c->snow_count) c->snow_count--;
+        if (mat == NW_MAT_SNOW && oldm != NW_MAT_SNOW) c->snow_count++;
+        if (oldm == NW_MAT_FIRE && mat != NW_MAT_FIRE && c->fire_count) c->fire_count--;
+        if (mat == NW_MAT_FIRE && oldm != NW_MAT_FIRE) {
+            c->fire_count++;
+            c->burn[idx] = 40; /* default burn-down; spread overrides per fuel */
+        } else if (mat != NW_MAT_FIRE && oldm == NW_MAT_FIRE) {
+            c->burn[idx] = 0;
+        }
         if ((oldm == NW_MAT_WIRE || oldm == NW_MAT_SENSOR || oldm == NW_MAT_ACTUATOR) &&
             !(mat == NW_MAT_WIRE || mat == NW_MAT_SENSOR || mat == NW_MAT_ACTUATOR) &&
             c->conductor_count) c->conductor_count--;
@@ -113,11 +127,29 @@ int nw_voxel_set(NexusWorld *w, int32_t x, int32_t y, int32_t z, uint32_t mat)
     return 1;
 }
 
+int nw_burn_at(const NexusWorld *w, int32_t x, int32_t y, int32_t z)
+{
+    NwChunk *c = nw_chunk_find(w, floordiv16(x), floordiv16(y), floordiv16(z));
+    if (!c) return 0;
+    return c->burn[local16(x) + 16 * local16(z) + 256 * local16(y)];
+}
+
+void nw_set_burn(NexusWorld *w, int32_t x, int32_t y, int32_t z, uint8_t ticks)
+{
+    NwChunk *c = nw_chunk_find_or_create(w, floordiv16(x), floordiv16(y), floordiv16(z));
+    if (!c) return;
+    c = nw_chunk_cow(w, c);
+    if (!c) return;
+    c->burn[local16(x) + 16 * local16(z) + 256 * local16(y)] = ticks;
+    c->dirty = 1;
+}
+
 int nw_mat_solid_for_chunk(const NexusWorld *w, const NwChunk *c, int mat)
 {
     float sig;
     if (mat == NW_MAT_EMPTY) return 0;
     if (mat == NW_MAT_WATER) return 0; /* fluid: flows, buoyifies, never blocks */
+    if (mat == NW_MAT_FIRE) return 0;  /* flames: occupy space, never block */
     if (mat == NW_MAT_DOOR) {
         sig = w->signal_current;
         if (c && (float)c->sig > sig) sig = (float)c->sig;
@@ -366,7 +398,7 @@ void nw_prune_joints(NexusWorld *w)
  * world unboundedly. Movement priority: straight down, down-diagonals,
  * then sideways across a supported floor.
  */
-typedef struct { int32_t x, y, z; } WaterCell;
+typedef struct { int32_t x, y, z; uint8_t mat; } WaterCell;
 static int water_cmp(const void *a, const void *b)
 {
     const WaterCell *va = (const WaterCell *)a;
@@ -386,6 +418,13 @@ static void water_move(NexusWorld *w, int32_t x, int32_t y, int32_t z,
                        int32_t tx, int32_t ty, int32_t tz)
 {
     (void)nw_voxel_set(w, tx, ty, tz, NW_MAT_WATER);
+    (void)nw_voxel_set(w, x, y, z, NW_MAT_EMPTY);
+}
+
+static void cell_move(NexusWorld *w, int32_t x, int32_t y, int32_t z,
+                      int32_t tx, int32_t ty, int32_t tz, uint32_t mat)
+{
+    (void)nw_voxel_set(w, tx, ty, tz, mat);
     (void)nw_voxel_set(w, x, y, z, NW_MAT_EMPTY);
 }
 
@@ -464,11 +503,12 @@ void nw_update_water(NexusWorld *w)
     for (ci = 0; ci < w->chunk_count; ci++) {
         const NwChunk *c = w->chunks[ci];
         int lx, ly, lz;
-        if (!c->water_count) continue; /* maintained count: no page scan */
+        if (!c->water_count && !c->snow_count) continue; /* maintained counts */
         for (ly = 0; ly < 16; ly++)
         for (lz = 0; lz < 16; lz++)
         for (lx = 0; lx < 16; lx++) {
-            if (c->vox[lx + 16 * lz + 256 * ly] != NW_MAT_WATER) continue;
+            uint8_t m = c->vox[lx + 16 * lz + 256 * ly];
+            if (m != NW_MAT_WATER && m != NW_MAT_SNOW) continue;
             if (n >= cap) {
                 size_t ncap = cap ? cap * 2 : 256;
                 WaterCell *np = (WaterCell *)realloc(cells, ncap * sizeof(WaterCell));
@@ -478,6 +518,7 @@ void nw_update_water(NexusWorld *w)
             cells[n].x = c->c[0] * 16 + lx;
             cells[n].y = c->c[1] * 16 + ly;
             cells[n].z = c->c[2] * 16 + lz;
+            cells[n].mat = m;
             n++;
         }
     }
@@ -486,7 +527,35 @@ void nw_update_water(NexusWorld *w)
     for (i = 0; i < n; i++) {
         int32_t x = cells[i].x, y = cells[i].y, z = cells[i].z;
         int rot, moved = 0;
-        if (nw_voxel_get(w, x, y, z) != NW_MAT_WATER) continue; /* already moved */
+        int cur = nw_voxel_get(w, x, y, z);
+        if (cur != NW_MAT_WATER && cur != NW_MAT_SNOW) continue; /* already moved */
+        if (cur == NW_MAT_SNOW) {
+            /* snow (v3.0): melts next to water, otherwise falls straight
+             * down / down-diagonals and piles up where it lands. */
+            static const int32_t nb[6][3] = {{1,0,0},{-1,0,0},{0,1,0},{0,-1,0},{0,0,1},{0,0,-1}};
+            int k, melt = 0;
+            for (k = 0; k < 6; k++)
+                if (nw_voxel_get(w, x + nb[k][0], y + nb[k][1], z + nb[k][2]) == NW_MAT_WATER) melt = 1;
+            if (melt) { (void)nw_voxel_set(w, x, y, z, NW_MAT_WATER); continue; }
+            if (chunk_exists_at(w, x, y - 1, z) && nw_voxel_get(w, x, y - 1, z) == NW_MAT_EMPTY &&
+                !nw_voxel_solid(w, x, y - 1, z)) {
+                cell_move(w, x, y, z, x, y - 1, z, NW_MAT_SNOW);
+                continue;
+            }
+            rot = (int)((w->tick + (uint64_t)(x * 31 + z * 17)) & 3);
+            for (k = 0; k < 4 && !moved; k++) {
+                int32_t tx = x + diag[(rot + k) & 3][0];
+                int32_t tz = z + diag[(rot + k) & 3][2];
+                if (nw_voxel_get(w, tx, y - 1, tz) == NW_MAT_EMPTY &&
+                    chunk_exists_at(w, tx, y - 1, tz) &&
+                    (nw_voxel_get(w, tx, y, tz) == NW_MAT_EMPTY ||
+                     nw_voxel_get(w, tx, y, tz) == NW_MAT_SNOW)) {
+                    cell_move(w, x, y, z, tx, y - 1, tz, NW_MAT_SNOW);
+                    moved = 1;
+                }
+            }
+            continue;
+        }
         /* down */
         if (chunk_exists_at(w, x, y - 1, z) && nw_voxel_get(w, x, y - 1, z) == NW_MAT_EMPTY &&
             !nw_voxel_solid(w, x, y - 1, z)) {
@@ -529,4 +598,143 @@ void nw_update_water(NexusWorld *w)
         (void)moved;
     }
     free(cells);
+}
+
+/* ---------------------------------------------------------------- fire */
+/*
+ * Cellular burning (v3.0), one step per tick over burning chunks.
+ * Each FIRE cell: extinguishes next to water; burns down its timer and
+ * dies; otherwise may ignite neighbouring fuel (WOOD/LEAF) with a
+ * deterministic per-(tick,cell) hash probability (stronger upward and
+ * into leaf). Ignited fuel becomes FIRE with a fuel-specific timer.
+ */
+static uint32_t fire_hash01(uint64_t tick, int32_t x, int32_t y, int32_t z, uint32_t salt)
+{
+    uint64_t h = sm64(tick * 0x9E3779B97F4A7C15ULL + salt * 0xD6E8FEB8ULL +
+                      (uint64_t)(uint32_t)x * 0x9E3779B1ULL +
+                      (uint64_t)(uint32_t)y * 0xC2B2AE3DULL +
+                      (uint64_t)(uint32_t)z * 0x27D4EB2FULL);
+    return (uint32_t)(h % 100u);
+}
+
+void nw_update_fire(NexusWorld *w)
+{
+    WaterCell *cells = NULL;
+    size_t n = 0, cap = 0, i;
+    uint32_t ci;
+    static const int32_t nb[6][3] = {{1,0,0},{-1,0,0},{0,1,0},{0,-1,0},{0,0,1},{0,0,-1}};
+    if (!w) return;
+    for (ci = 0; ci < w->chunk_count; ci++) {
+        const NwChunk *c = w->chunks[ci];
+        int lx, ly, lz;
+        if (!c->fire_count) continue;
+        for (ly = 0; ly < 16; ly++)
+        for (lz = 0; lz < 16; lz++)
+        for (lx = 0; lx < 16; lx++) {
+            if (c->vox[lx + 16 * lz + 256 * ly] != NW_MAT_FIRE) continue;
+            if (n >= cap) {
+                size_t ncap = cap ? cap * 2 : 256;
+                WaterCell *np = (WaterCell *)realloc(cells, ncap * sizeof(WaterCell));
+                if (!np) { free(cells); return; }
+                cells = np; cap = ncap;
+            }
+            cells[n].x = c->c[0] * 16 + lx;
+            cells[n].y = c->c[1] * 16 + ly;
+            cells[n].z = c->c[2] * 16 + lz;
+            cells[n].mat = NW_MAT_FIRE;
+            n++;
+        }
+    }
+    if (!n) { free(cells); return; }
+    qsort(cells, n, sizeof(WaterCell), water_cmp);
+    for (i = 0; i < n; i++) {
+        int32_t x = cells[i].x, y = cells[i].y, z = cells[i].z;
+        int k, wet = 0, burn;
+        if (nw_voxel_get(w, x, y, z) != NW_MAT_FIRE) continue;
+        for (k = 0; k < 6; k++)
+            if (nw_voxel_get(w, x + nb[k][0], y + nb[k][1], z + nb[k][2]) == NW_MAT_WATER) wet = 1;
+        if (wet) { (void)nw_voxel_set(w, x, y, z, NW_MAT_EMPTY); continue; }
+        burn = nw_burn_at(w, x, y, z);
+        if (burn <= 1) { (void)nw_voxel_set(w, x, y, z, NW_MAT_EMPTY); continue; }
+        nw_set_burn(w, x, y, z, (uint8_t)(burn - 1));
+        for (k = 0; k < 6; k++) {
+            int32_t tx = x + nb[k][0], ty = y + nb[k][1], tz = z + nb[k][2];
+            int tm = nw_voxel_get(w, tx, ty, tz);
+            uint32_t prob;
+            if (tm != NW_MAT_WOOD && tm != NW_MAT_LEAF) continue;
+            prob = (tm == NW_MAT_LEAF) ? 26u : 9u;
+            if (nb[k][1] > 0) prob += 10u;       /* flames crawl upward */
+            if (fire_hash01(w->tick, tx, ty, tz, (uint32_t)k + (tm == NW_MAT_LEAF ? 77u : 0u)) < prob) {
+                (void)nw_voxel_set(w, tx, ty, tz, NW_MAT_FIRE);
+                nw_set_burn(w, tx, ty, tz, tm == NW_MAT_LEAF ? (uint8_t)22 : (uint8_t)110);
+            }
+        }
+    }
+    free(cells);
+}
+
+/* ---------------------------------------------------------- structures */
+static void put_if_empty(NexusWorld *w, int32_t x, int32_t y, int32_t z, uint32_t mat)
+{
+    if (nw_voxel_get(w, x, y, z) == NW_MAT_EMPTY)
+        (void)nw_voxel_set(w, x, y, z, mat);
+}
+
+NwStatus nexus_world_gen_structures(NexusWorld *w, uint32_t seed)
+{
+    int i;
+    if (!w) return NW_ERR_INVALID_ARG;
+    for (i = 0; i < 26; i++) {
+        uint64_t h = sm64((uint64_t)seed * 0xA0761D6478BD642FULL +
+                          (uint64_t)(uint32_t)(i + 1) * 0x9E3779B97F4A7C15ULL);
+        int32_t x = (int32_t)(h % 31u) - 15;
+        int32_t z = (int32_t)((h >> 17) % 31u) - 15;
+        uint32_t kind = (uint32_t)((h >> 33) % 4u);
+        int32_t top = -100, y, base;
+        float dcx = (float)x + 0.5f, dcz = (float)z + 0.5f;
+        uint32_t ei;
+        int blocked = 0;
+        if (dcx * dcx + dcz * dcz < 16.0f) continue; /* keep spawn playable */
+        for (ei = 0; ei < w->entity_count; ei++) {
+            float dx = w->entities[ei].pos[0] - ((float)x + 0.5f);
+            float dz = w->entities[ei].pos[2] - ((float)z + 0.5f);
+            if (dx * dx + dz * dz < 2.25f) { blocked = 1; break; }
+        }
+        if (blocked) continue;
+        for (y = 10; y >= -2; y--) {
+            if (nw_voxel_solid(w, x, y, z)) { top = y; break; }
+        }
+        if (top == -100) continue;
+        base = top + 1;
+        if (kind == 0) {
+            /* tree: wood trunk, leaf canopy */
+            int lvl, dx, dz;
+            for (y = 0; y < 3; y++) put_if_empty(w, x, base + y, z, NW_MAT_WOOD);
+            for (lvl = 2; lvl <= 3; lvl++)
+                for (dz = -1; dz <= 1; dz++)
+                    for (dx = -1; dx <= 1; dx++) {
+                        uint64_t hh = sm64(h ^ (uint64_t)(lvl * 31 + dx * 7 + dz * 13));
+                        if (lvl == 2 && !dx && !dz) continue; /* trunk top */
+                        if ((hh & 3u) == 0u && (dx || dz)) continue; /* ragged edge */
+                        put_if_empty(w, x + dx, base + lvl, z + dz, NW_MAT_LEAF);
+                    }
+            put_if_empty(w, x, base + 4, z, NW_MAT_LEAF);
+        } else if (kind == 1) {
+            /* boulder */
+            put_if_empty(w, x, base, z, NW_MAT_STONE);
+            if (((h >> 41) & 1u)) put_if_empty(w, x, base + 1, z, NW_MAT_STONE);
+            if (((h >> 42) & 1u)) put_if_empty(w, x + 1, base, z, NW_MAT_STONE);
+        } else if (kind == 2) {
+            /* ruined pillar */
+            int hh2 = 2 + (int)((h >> 45) % 3u);
+            for (y = 0; y < hh2; y++) put_if_empty(w, x, base + y, z, NW_MAT_STONE);
+            if (((h >> 47) & 1u)) put_if_empty(w, x, base + hh2, z, NW_MAT_LEAF);
+        } else {
+            /* snow/wood scatter mound on the surface */
+            put_if_empty(w, x, base, z, ((h >> 43) & 1u) ? NW_MAT_WOOD : NW_MAT_SNOW);
+        }
+    }
+    nw_update_signals(w);
+    nw_update_stress(w);
+    return NW_OK;
 }

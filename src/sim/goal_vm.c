@@ -101,6 +101,33 @@ static void term_eval(NexusWorld *w, const NexusGoalTerm *t,
         sat = (float)w->tick >= thr;
         break;
     }
+    case NW_GOAL_INVENTORY_COUNT: { /* v3.0 */
+        float tot = 0.0f;
+        uint32_t mi;
+        float thr = t->threshold > 0.0f ? t->threshold : 1.0f;
+        for (mi = 1; mi <= NW_MAT_SNOW; mi++) tot += (float)w->inventory[mi];
+        p = clamp01(tot / thr);
+        sat = tot >= thr;
+        break;
+    }
+    case NW_GOAL_CREATURE_NEAR: { /* v3.0 */
+        float radius = t->threshold > 0.0f ? t->threshold : 2.0f;
+        float best = 1e30f;
+        uint32_t i;
+        if (target && target->kind == NW_ENTITY_CREATURE) {
+            best = dist_to(target, w->entities[0].pos);
+        } else {
+            for (i = 1; i < w->entity_count; i++) {
+                if (w->entities[i].kind != NW_ENTITY_CREATURE) continue;
+                float d = dist_to(&w->entities[i], w->entities[0].pos);
+                if (d < best) best = d;
+            }
+        }
+        if (best >= 1e29f) { p = 0.0f; sat = 0; break; }
+        p = clamp01(1.0f - best / 15.0f);
+        sat = best <= radius;
+        break;
+    }
     default:
         p = 0.0f; sat = 0;
         break;

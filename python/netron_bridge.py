@@ -23,8 +23,10 @@ from dataclasses import dataclass, field
 from typing import Dict, List, Optional, Sequence
 
 from nexus_env import (
-    TOOL_BLAST, TOOL_GRAB_DROP, TOOL_REPAIR_STRESS, TOOL_ROPE, TOOL_ROTATE,
-    TOOL_SCULPT_VOXEL, TOOL_SPAWN_BLOCK, TOOL_WELD_MERGE, TOOL_WIRE_SIGNAL,
+    TOOL_BLAST, TOOL_COLLECT, TOOL_GRAB_DROP, TOOL_IGNITE,
+    TOOL_PLACE_INVENTORY, TOOL_REPAIR_STRESS, TOOL_ROPE, TOOL_ROTATE,
+    TOOL_SCULPT_VOXEL, TOOL_SPAWN_BLOCK, TOOL_SPAWN_CREATURE,
+    TOOL_WELD_MERGE, TOOL_WIRE_SIGNAL,
     NexusWorld, VerifyReport,
 )
 
@@ -38,6 +40,10 @@ TOOL_ENERGY = {
     TOOL_ROTATE: 1.0,
     TOOL_BLAST: 4.0,  # default radius 2 m x 2 energy/m (C-side exact charge)
     TOOL_ROPE: 1.0,
+    TOOL_COLLECT: 0.5,
+    TOOL_PLACE_INVENTORY: 1.0,
+    TOOL_SPAWN_CREATURE: 5.0,
+    TOOL_IGNITE: 1.0,
 }
 ENERGY_BUDGET = 100.0
 

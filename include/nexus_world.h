@@ -85,9 +85,16 @@ typedef enum {
     NW_TOOL_ROTATE        = 7, /* Rotate held (else nearest) block 90° about Y */
     NW_TOOL_BLAST         = 8, /* Carve a sphere of voxels + impulse nearby bodies.
                                   tool_param[3] = radius in metres (default 2) */
-    NW_TOOL_ROPE          = 9  /* Toggle an XPBD rope: nearest block to the agent
+    NW_TOOL_ROPE          = 9, /* Toggle an XPBD rope: nearest block to the agent
                                   (tool_param[0] > 0.5: to its nearest neighbour
                                   block instead of to the agent) (v2.3) */
+    NW_TOOL_COLLECT       = 10, /* Harvest the target voxel (sculpt offsets)
+                                  into the agent inventory (v3.0) */
+    NW_TOOL_PLACE_INVENTORY = 11, /* Place an inventoried material
+                                  (tool_param[3]=material) at the target cell */
+    NW_TOOL_SPAWN_CREATURE = 12, /* Spawn a wandering creature body near the
+                                  agent (tool_param = spawn offsets) */
+    NW_TOOL_IGNITE        = 13  /* Ignite a flammable target voxel (wood/leaf) */
 } NwToolOp;
 
 /* Voxel / block materials. Also used as per-pixel semantic IDs.
@@ -103,8 +110,20 @@ typedef enum {
     NW_MAT_ACTUATOR= 6,
     NW_MAT_DOOR    = 7,  /* solid unless a neighbouring conductor is powered */
     NW_MAT_HAZARD  = 8,  /* solid; damages the agent while adjacent (v2.2) */
-    NW_MAT_WATER   = 9   /* flowing fluid: not solid, buoyancy (v2.3) */
+    NW_MAT_WATER   = 9,  /* flowing fluid: not solid, buoyancy (v2.3) */
+    NW_MAT_FIRE    = 10, /* burning cell: not solid, spreads to wood/leaf,
+                            extinguished by water, burns the agent (v3.0) */
+    NW_MAT_LEAF    = 11, /* solid foliage: highly flammable (v3.0) */
+    NW_MAT_SNOW    = 12  /* granular solid: falls and piles up (v3.0) */
 } NwMaterial;
+
+/* Weather systems (v3.0). Intensity is clamped to [0,1]. */
+typedef enum {
+    NW_WEATHER_CLEAR    = 0,
+    NW_WEATHER_RAIN     = 1, /* water precipitation + gusts, dims the sun */
+    NW_WEATHER_STORM    = 2, /* heavy rain, strong gusts, lightning flashes */
+    NW_WEATHER_SNOW     = 3  /* falling snow that piles up, mild gusts */
+} NwWeather;
 
 /* GoalVM primitives (zero-recompile composable rewards). */
 typedef enum {
@@ -115,7 +134,9 @@ typedef enum {
     NW_GOAL_CARRY_TO_ZONE    = 5, /* dist(held|target_entity, target_xyz) <= threshold */
     NW_GOAL_KEEP_STRESS_BELOW= 6, /* peak_stress_ratio <= threshold (default 1) */
     NW_GOAL_ACTIVATE_SIGNAL  = 7, /* current signal level > 0 */
-    NW_GOAL_SURVIVE_TICKS    = 8  /* tick >= threshold */
+    NW_GOAL_SURVIVE_TICKS    = 8,  /* tick >= threshold */
+    NW_GOAL_INVENTORY_COUNT  = 9,  /* total collected voxels >= threshold (v3.0) */
+    NW_GOAL_CREATURE_NEAR    = 10  /* nearest creature within threshold m (v3.0) */
 } NwGoalOp;
 
 /* Blueprint-gate violation bitmask. */
@@ -145,8 +166,12 @@ typedef struct NexusWorld NexusWorld;
  *                   [12] energy remaining  [13] agent support (CoM) margin
  *                   [14] signal level  [15] tick/3600  [16..17] fwd x,z
  *                   [18] pitch sin  [19] speed  [20..22] last move input
- *                   [23] accumulated hazard damage (25 = fatal)
- *                   [24] sun elevation sin(2pi*day_frac) (v2.4)  [25..47] reserved 0
+ *                   [23] accumulated hazard damage (25 = fatal; fire counts)
+ *                   [24] sun elevation sin(2pi*day_frac), weather-dimmed (v2.4)
+ *                   [25..36] inventory counts per material 1..12 (v3.0)
+ *                   [37] weather enum  [38] weather intensity
+ *                   [39] creature count  [40] burning voxel count
+ *                   [41..47] reserved 0
  *   telemetry[16]   [0] slip impulse  [1] peak stress ratio  [2] enclosure
  *                   [3] hazard (max(1-enclosure, hazard-adjacency))  [4] delta kinetic energy
  *                   [5] min CoM margin (world)  [6] fracture count
@@ -154,7 +179,7 @@ typedef struct NexusWorld NexusWorld;
  *                   (999 if none)  [9] energy used  [10] sleeping entities
  *                   [11] held entity id  [12] goal progress of term 0
  *                   [13] entities above agent  [14] peak during this tick
- *                   [15] reserved
+ *                   [15] lightning flash brightness 0..1 (v3.0)
  */
 typedef struct {
     float    depth[NW_OBS_PIXELS];              /* 16384 B */
@@ -271,6 +296,12 @@ NW_API NwStatus    nexus_world_set_time(NexusWorld *w, float day_frac);
 /* Procedural heightmap terrain over the starter platform region
  * ([-16,16)^2, flattened near spawn). Deterministic in (seed,max_height). */
 NW_API NwStatus    nexus_world_gen_terrain(NexusWorld *w, uint32_t seed, uint32_t max_height);
+/* Weather (v3.0): precipitation, gusts, lightning; hashed/serialised. */
+NW_API NwStatus    nexus_world_set_weather(NexusWorld *w, uint32_t weather, float intensity);
+/* Procedural structures (v3.0): trees, boulders and ruins scattered over
+ * the current voxel surface (call after gen_terrain for best results).
+ * Deterministic in seed; never overwrites existing voxels or spawn area. */
+NW_API NwStatus    nexus_world_gen_structures(NexusWorld *w, uint32_t seed);
 
 /* Persistence, flight-recorder replay & glTF export */
 NW_API NwStatus    nexus_world_save_wal(const NexusWorld *w, const char *path);

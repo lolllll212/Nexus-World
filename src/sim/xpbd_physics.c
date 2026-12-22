@@ -241,8 +241,34 @@ static int check_supported(NexusWorld *w, const NwEntity *e)
     return 0;
 }
 
+/* Effective wind = base wind + deterministic weather gusts (v3.0). */
+static void weather_gust(const NexusWorld *w, float out[3])
+{
+    float tt = (float)(w->tick % 100000u) * 0.01f;
+    float wave = 0.55f + 0.45f * sinf(tt * 1.7f) * sinf(tt * 0.43f + 1.7f);
+    float mag = 0.0f;
+    out[0] = w->wind[0]; out[1] = w->wind[1]; out[2] = w->wind[2];
+    if (w->weather_intensity <= 0.0f || wave < 0.0f) wave = 0.0f;
+    if (w->weather == NW_WEATHER_STORM) mag = 20.0f * w->weather_intensity * wave;
+    else if (w->weather == NW_WEATHER_RAIN) mag = 5.0f * w->weather_intensity * wave;
+    else if (w->weather == NW_WEATHER_SNOW) mag = 3.0f * w->weather_intensity * wave;
+    out[0] += mag;
+    out[2] += mag * 0.35f;
+}
+
+/* Deterministic per-creature wander direction (no stored wander state:
+ * derived from entity id + coarse tick phase, so forks/loads agree). */
+static float creature_rand01(uint32_t id, uint32_t phase, uint32_t salt)
+{
+    uint32_t x = id * 0x9E3779B1u ^ phase * 0x85EBCA6Bu ^ salt * 0x27D4EB2Fu;
+    x ^= x >> 16; x *= 0x7FEB352Du; x ^= x >> 15; x *= 0x846CA68Bu; x ^= x >> 16;
+    return (float)(x >> 8) * (1.0f / 16777216.0f);
+}
+
 static void physics_substep(NexusWorld *w, const NexusAction *act, float h)
 {
+    float ew[3];
+    weather_gust(w, ew);
     uint32_t i;
     /* integrate */
     for (i = 0; i < w->entity_count; i++) {
@@ -279,14 +305,46 @@ static void physics_substep(NexusWorld *w, const NexusAction *act, float h)
                     if (act->move[2] > 0.5f && sub > 0.1f)
                         e->vel[1] += 25.0f * h * sub; /* swim up thrust */
                 } else if (e->vel[1] < 0.0f) e->vel[1] = 0.0f;
-            } else {
-                /* wind (v2.4): acceleration scaled by area/mass proxy */
+            } else if (e->kind == NW_ENTITY_CREATURE) {
+                /* autonomous wanderer (v3.0): new heading every 64 ticks,
+                 * ground-speed blend, hop when a wall blocks the path. */
+                uint32_t phase = (uint32_t)(w->tick >> 6);
+                float ang = creature_rand01(e->id, phase, 1u) * 6.2831853f;
+                float spd = 1.2f + creature_rand01(e->id, phase, 2u) * 1.4f;
+                float cblend = 8.0f * h; if (cblend > 1.0f) cblend = 1.0f;
                 float wa = 6.0f / (e->mass > 0.1f ? e->mass : 0.1f);
                 if (wa > 1.5f) wa = 1.5f;
                 if (wa < 0.05f) wa = 0.05f;
-                e->vel[0] += w->wind[0] * wa * h;
-                e->vel[1] += w->wind[1] * wa * h;
-                e->vel[2] += w->wind[2] * wa * h;
+                e->yaw = ang;
+                e->vel[0] += (sinf(ang) * spd - e->vel[0]) * cblend;
+                e->vel[2] += (cosf(ang) * spd - e->vel[2]) * cblend;
+                e->vel[0] += ew[0] * wa * h;
+                e->vel[1] += ew[1] * wa * h;
+                e->vel[2] += ew[2] * wa * h;
+                if (sub > 0.05f) {
+                    float dragf = 1.0f - 2.0f * h * sub;
+                    if (dragf < 0.0f) dragf = 0.0f;
+                    e->vel[0] *= dragf; e->vel[2] *= dragf;
+                }
+                if (e->grounded) {
+                    int32_t px = (int32_t)floorf(e->pos[0] + sinf(ang) * (e->half[0] + 0.7f));
+                    int32_t pz = (int32_t)floorf(e->pos[2] + cosf(ang) * (e->half[2] + 0.7f));
+                    int32_t py = (int32_t)floorf(e->pos[1] - e->half[1] + 0.2f);
+                    if (nw_voxel_solid(w, px, py, pz) || nw_voxel_solid(w, px, py + 1, pz))
+                        e->vel[1] = 5.0f; /* hop the obstacle */
+                }
+                if (!e->grounded) {
+                    e->vel[1] -= NW_GRAVITY * gscale * h;
+                } else if (e->vel[1] < 0.0f) e->vel[1] = 0.0f;
+                if (e->vel[1] < -30.0f) e->vel[1] = -30.0f;
+            } else {
+                /* wind (v2.4) + weather gusts (v3.0): mass-scaled accel */
+                float wa = 6.0f / (e->mass > 0.1f ? e->mass : 0.1f);
+                if (wa > 1.5f) wa = 1.5f;
+                if (wa < 0.05f) wa = 0.05f;
+                e->vel[0] += ew[0] * wa * h;
+                e->vel[1] += ew[1] * wa * h;
+                e->vel[2] += ew[2] * wa * h;
                 e->vel[1] -= NW_GRAVITY * gscale * h;
                 if (sub > 0.05f) {
                     float dragf = 1.0f - 4.0f * h * sub;
@@ -348,7 +406,7 @@ static void physics_substep(NexusWorld *w, const NexusAction *act, float h)
             e->supported = sup > 0.5f ? 1u : 0u;
             e->grounded = e->supported;
             if (e->supported) {
-                float damp = 1.0f - 10.0f * h;
+                float damp = 1.0f - (e->kind == NW_ENTITY_CREATURE ? 2.0f : 10.0f) * h;
                 if (damp < 0.0f) damp = 0.0f;
                 e->vel[0] *= damp; e->vel[2] *= damp;
                 if (impact_vy < -1.5f && rest > 0.0f) {
@@ -377,6 +435,46 @@ static void physics_substep(NexusWorld *w, const NexusAction *act, float h)
     }
 }
 
+/* Weather precipitation + lightning (v3.0), once per tick. Spawn
+ * columns/hights come from the world PCG (seeded, serialised), so a
+ * replayed action stream reproduces the exact same weather. */
+static void nw_update_weather(NexusWorld *w)
+{
+    const NwEntity *a;
+    int attempts, i;
+    uint32_t mat;
+    if (w->lightning) w->lightning--;
+    if (!w->entity_count || w->weather == NW_WEATHER_CLEAR ||
+        w->weather_intensity <= 0.0f)
+        return;
+    a = &w->entities[0];
+    if (w->weather == NW_WEATHER_SNOW) {
+        attempts = 2 + (int)(3.0f * w->weather_intensity);
+        mat = NW_MAT_SNOW;
+    } else if (w->weather == NW_WEATHER_STORM) {
+        attempts = 5 + (int)(5.0f * w->weather_intensity);
+        mat = NW_MAT_WATER;
+        if (nw_rng_float(w) < 0.02f * w->weather_intensity) {
+            float sx = a->pos[0] + (nw_rng_float(w) * 8.0f - 4.0f);
+            float sz = a->pos[2] + (nw_rng_float(w) * 8.0f - 4.0f);
+            float dx = sx - a->pos[0], dz = sz - a->pos[2];
+            w->lightning = 6;
+            if (w->enclosure_score < 0.5f && dx * dx + dz * dz < 2.25f)
+                w->hazard_damage += 1.5f; /* near strike while exposed */
+        }
+    } else { /* RAIN */
+        attempts = 2 + (int)(3.0f * w->weather_intensity);
+        mat = NW_MAT_WATER;
+    }
+    for (i = 0; i < attempts; i++) {
+        int32_t cx = (int32_t)floorf(a->pos[0]) + (int32_t)(nw_rng_float(w) * 17.0f) - 8;
+        int32_t cz = (int32_t)floorf(a->pos[2]) + (int32_t)(nw_rng_float(w) * 17.0f) - 8;
+        int32_t cy = (int32_t)floorf(a->pos[1]) + 9 + (int32_t)(nw_rng_float(w) * 3.0f);
+        if (nw_voxel_get(w, cx, cy, cz) == NW_MAT_EMPTY)
+            (void)nw_voxel_set(w, cx, cy, cz, mat);
+    }
+}
+
 void nw_physics_tick(NexusWorld *w, const NexusAction *act, float dt)
 {
     static const NexusAction kIdle; /* zeroed */
@@ -390,7 +488,9 @@ void nw_physics_tick(NexusWorld *w, const NexusAction *act, float dt)
     if (w->signal_sticky > 0.0f && act->tool_op == NW_TOOL_WIRE_SIGNAL)
         w->signal_current = w->signal_sticky;
     nw_update_signals(w); /* refresh sensor/wire/door field for this tick */
-    nw_update_water(w);   /* cellular fluid step (v2.3) */
+    nw_update_water(w);   /* cellular fluid step (v2.3) + snow (v3.0) */
+    nw_update_fire(w);    /* cellular burning/spread (v3.0) */
+    nw_update_weather(w); /* precipitation + lightning (v3.0) */
     nw_prune_joints(w);   /* drop ropes whose bodies fractured/were removed */
     {
         uint32_t ei;
@@ -416,10 +516,11 @@ void nw_physics_tick(NexusWorld *w, const NexusAction *act, float dt)
     {
         uint32_t i;
         float wmag2 = w->wind[0]*w->wind[0] + w->wind[1]*w->wind[1] + w->wind[2]*w->wind[2];
+        int storm_wake = (w->weather == NW_WEATHER_STORM && w->weather_intensity > 0.6f);
         for (i = 1; i < w->entity_count; i++) {
             NwEntity *e = &w->entities[i];
             if ((e->flags & NW_FLAG_SLEEPING) &&
-                (!check_supported(w, e) || wmag2 > 225.0f)) /* storm wakes sleepers */
+                (!check_supported(w, e) || wmag2 > 225.0f || storm_wake))
                 e->flags &= ~NW_FLAG_SLEEPING;
         }
     }
@@ -441,7 +542,8 @@ void nw_physics_tick(NexusWorld *w, const NexusAction *act, float dt)
         for (y = y0; y <= y1 && !w->hazard_proximity; y++)
             for (z = z0; z <= z1 && !w->hazard_proximity; z++)
                 for (x = x0; x <= x1; x++)
-                    if (nw_voxel_get(w, x, y, z) == NW_MAT_HAZARD) {
+                    if (nw_voxel_get(w, x, y, z) == NW_MAT_HAZARD ||
+                        nw_voxel_get(w, x, y, z) == NW_MAT_FIRE) { /* fire burns too (v3.0) */
                         w->hazard_proximity = 1.0f;
                         break;
                     }
@@ -451,8 +553,12 @@ void nw_physics_tick(NexusWorld *w, const NexusAction *act, float dt)
      * enclosure (this tick's ray-escape score) is the insulation. */
     {
         float sun = sinf(6.2831853f * w->time_frac);
+        float wmul = 1.0f; /* wet nights chill faster (v3.0) */
+        if (w->weather == NW_WEATHER_RAIN) wmul = 1.0f + w->weather_intensity;
+        else if (w->weather == NW_WEATHER_STORM) wmul = 1.0f + 1.5f * w->weather_intensity;
+        else if (w->weather == NW_WEATHER_SNOW) wmul = 1.0f + 0.5f * w->weather_intensity;
         if (sun < 0.0f && w->enclosure_score < 0.5f)
-            w->hazard_damage += 0.05f * (-sun) * (1.0f - w->enclosure_score);
+            w->hazard_damage += 0.05f * (-sun) * (1.0f - w->enclosure_score) * wmul;
     }
     w->time_frac += 1.0f / 3600.0f; /* one full day = 3600 ticks = 60 s */
     if (w->time_frac >= 1.0f) w->time_frac -= 1.0f;
@@ -541,7 +647,7 @@ static void tool_spawn(NexusWorld *w, const NexusAction *act)
     uint32_t mat = (uint32_t)(act->tool_param[3] + 0.5f);
     int lift;
     if (mat == 0) mat = NW_MAT_WOOD;
-    if (mat > NW_MAT_WATER) mat = NW_MAT_WOOD;
+    if (mat > NW_MAT_SNOW || mat == NW_MAT_FIRE || mat == NW_MAT_WATER) mat = NW_MAT_WOOD;
     agent_basis(w, fwd, right);
     (void)right;
     base[0] = w->entities[0].pos[0] + fwd[0] * 2.0f + act->tool_param[0];
@@ -559,27 +665,121 @@ static void tool_spawn(NexusWorld *w, const NexusAction *act)
     }
 }
 
-static void tool_sculpt(NexusWorld *w, const NexusAction *act)
+/* Shared sculpt-offset target cell (tool_param[0..2] are offsets from
+ * the agent's feet cell; all-zero targets 3 m ahead at feet+1). */
+static void action_target_cell(const NexusWorld *w, const NexusAction *act,
+                               int32_t *tx, int32_t *ty, int32_t *tz)
 {
     float fwd[3], right[3];
-    int32_t tx, ty, tz;
-    uint32_t mat;
     agent_basis(w, fwd, right);
     (void)right;
     if (act->tool_param[0] != 0.0f || act->tool_param[1] != 0.0f || act->tool_param[2] != 0.0f) {
-        tx = (int32_t)floorf(w->entities[0].pos[0] + act->tool_param[0]);
-        ty = (int32_t)floorf(w->entities[0].pos[1] - w->entities[0].half[1] + act->tool_param[1]);
-        tz = (int32_t)floorf(w->entities[0].pos[2] + act->tool_param[2]);
+        *tx = (int32_t)floorf(w->entities[0].pos[0] + act->tool_param[0]);
+        *tz = (int32_t)floorf(w->entities[0].pos[2] + act->tool_param[2]);
         /* tool_param is an offset from the agent's feet cell */
-        ty = (int32_t)floorf(w->entities[0].pos[1] - w->entities[0].half[1]) + (int32_t)(act->tool_param[1] + (act->tool_param[1] >= 0 ? 0.5f : -0.5f));
+        *ty = (int32_t)floorf(w->entities[0].pos[1] - w->entities[0].half[1]) + (int32_t)(act->tool_param[1] + (act->tool_param[1] >= 0 ? 0.5f : -0.5f));
     } else {
-        tx = (int32_t)floorf(w->entities[0].pos[0] + fwd[0] * 3.0f);
-        ty = (int32_t)floorf(w->entities[0].pos[1] - w->entities[0].half[1] + 1.0f);
-        tz = (int32_t)floorf(w->entities[0].pos[2] + fwd[2] * 3.0f);
+        *tx = (int32_t)floorf(w->entities[0].pos[0] + fwd[0] * 3.0f);
+        *ty = (int32_t)floorf(w->entities[0].pos[1] - w->entities[0].half[1] + 1.0f);
+        *tz = (int32_t)floorf(w->entities[0].pos[2] + fwd[2] * 3.0f);
     }
+}
+
+static void tool_sculpt(NexusWorld *w, const NexusAction *act)
+{
+    int32_t tx, ty, tz;
+    uint32_t mat;
+    action_target_cell(w, act, &tx, &ty, &tz);
     mat = (uint32_t)(act->tool_param[3] + 0.5f);
-    if (mat > NW_MAT_WATER) mat = NW_MAT_WOOD;
+    if (mat > NW_MAT_SNOW) mat = NW_MAT_WOOD;
     if (nw_voxel_set(w, tx, ty, tz, mat)) w->energy_used += 1.0f;
+}
+
+static int target_in_reach(const NexusWorld *w, int32_t tx, int32_t ty, int32_t tz)
+{
+    const NwEntity *a = &w->entities[0];
+    float dx = (float)tx + 0.5f - a->pos[0];
+    float dy = (float)ty + 0.5f - a->pos[1];
+    float dz = (float)tz + 0.5f - a->pos[2];
+    return dx * dx + dy * dy + dz * dz <= 12.25f; /* 3.5 m */
+}
+
+/* Harvest a voxel into the inventory (v3.0). */
+static void tool_collect(NexusWorld *w, const NexusAction *act)
+{
+    int32_t tx, ty, tz;
+    int mat;
+    action_target_cell(w, act, &tx, &ty, &tz);
+    if (!target_in_reach(w, tx, ty, tz)) return;
+    mat = nw_voxel_get(w, tx, ty, tz);
+    switch (mat) {
+    case NW_MAT_STONE: case NW_MAT_WOOD: case NW_MAT_METAL:
+    case NW_MAT_WIRE: case NW_MAT_SENSOR: case NW_MAT_ACTUATOR:
+    case NW_MAT_DOOR: case NW_MAT_LEAF: case NW_MAT_SNOW:
+        break;
+    default:
+        return; /* empty / fluids / fire / hazard cannot be carried */
+    }
+    if (w->inventory[mat] >= 999u) return;
+    if (nw_voxel_set(w, tx, ty, tz, NW_MAT_EMPTY)) {
+        w->inventory[mat]++;
+        w->energy_used += 0.5f;
+    }
+}
+
+/* Place an inventoried voxel (v3.0); consumes one unit, needs an
+ * empty target cell within reach. */
+static void tool_place_inventory(NexusWorld *w, const NexusAction *act)
+{
+    int32_t tx, ty, tz;
+    uint32_t mat = (uint32_t)(act->tool_param[3] + 0.5f);
+    if (mat == 0 || mat > NW_MAT_SNOW) return;
+    if (mat == NW_MAT_WATER || mat == NW_MAT_FIRE || mat == NW_MAT_HAZARD) return;
+    if (w->inventory[mat] == 0) return;
+    action_target_cell(w, act, &tx, &ty, &tz);
+    if (!target_in_reach(w, tx, ty, tz)) return;
+    if (nw_voxel_get(w, tx, ty, tz) != NW_MAT_EMPTY) return;
+    if (nw_voxel_set(w, tx, ty, tz, mat)) {
+        w->inventory[mat]--;
+        w->energy_used += 1.0f;
+    }
+}
+
+/* Ignite a flammable target voxel (v3.0). */
+static void tool_ignite(NexusWorld *w, const NexusAction *act)
+{
+    int32_t tx, ty, tz;
+    int mat;
+    action_target_cell(w, act, &tx, &ty, &tz);
+    if (!target_in_reach(w, tx, ty, tz)) return;
+    mat = nw_voxel_get(w, tx, ty, tz);
+    if (mat != NW_MAT_WOOD && mat != NW_MAT_LEAF) return;
+    if (nw_voxel_set(w, tx, ty, tz, NW_MAT_FIRE)) {
+        nw_set_burn(w, tx, ty, tz, mat == NW_MAT_LEAF ? (uint8_t)22 : (uint8_t)110);
+        w->energy_used += 1.0f;
+    }
+}
+
+/* Spawn a wandering creature body (v3.0). */
+static void tool_spawn_creature(NexusWorld *w, const NexusAction *act)
+{
+    float fwd[3], right[3], base[3], half[3] = {0.35f, 0.45f, 0.35f};
+    int lift;
+    agent_basis(w, fwd, right);
+    (void)right;
+    base[0] = w->entities[0].pos[0] + fwd[0] * 2.0f + act->tool_param[0];
+    base[1] = w->entities[0].pos[1] + act->tool_param[1];
+    base[2] = w->entities[0].pos[2] + fwd[2] * 2.0f + act->tool_param[2];
+    if (base[1] == w->entities[0].pos[1]) base[1] = 0.5f;
+    for (lift = 0; lift < 8; lift++) {
+        float p[3];
+        p[0] = base[0]; p[1] = base[1] + (float)lift * 1.02f; p[2] = base[2];
+        if (aabb_free(w, p, half)) {
+            (void)nw_spawn_entity(w, NW_ENTITY_CREATURE, NW_MAT_ACTUATOR, p, half);
+            w->energy_used += 5.0f;
+            return;
+        }
+    }
 }
 
 static void tool_weld(NexusWorld *w)
@@ -811,6 +1011,10 @@ void nw_exec_tool(NexusWorld *w, const NexusAction *act)
     case NW_TOOL_ROTATE:        tool_rotate(w); break;
     case NW_TOOL_BLAST:         tool_blast(w, act); break;
     case NW_TOOL_ROPE:          tool_rope(w, act); break;
+    case NW_TOOL_COLLECT:         tool_collect(w, act); break;
+    case NW_TOOL_PLACE_INVENTORY:  tool_place_inventory(w, act); break;
+    case NW_TOOL_SPAWN_CREATURE:  tool_spawn_creature(w, act); break;
+    case NW_TOOL_IGNITE:          tool_ignite(w, act); break;
     default: break;
     }
 }

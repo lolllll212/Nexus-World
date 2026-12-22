@@ -1,0 +1,252 @@
+# Nexus-World — Implementation Report
+
+*A deterministic embodied research engine for Nexus / Netron-AGI,
+calibrated for a Ryzen 5 7535HS / 16 GB DDR5 / RTX 3050 4 GB machine.*
+
+This report documents everything implemented in the repository from the
+first commit (`5489f33`, v1) through v3.0, the current HEAD of
+`arena/bfe34841-nexus-world`.
+
+---
+
+## 1. What it is
+
+`nexus_world` is a single-file-header C99 simulation core (zero
+dependencies, flat C ABI v2) with a zero-copy Python training layer.
+One persistent **Live Trunk** world runs the canonical simulation;
+training, planning and verification happen in cheap **Dreaming Forks**
+that share voxel pages copy-on-write (CoW). The engine is CPU-only —
+it uses **0 MB of VRAM** — leaving the RTX 3050 entirely free for
+PyTorch world models and policies.
+
+Design pillars, in priority order:
+
+1. **Determinism.** Same seed + same actions ⇒ bit-identical 64-bit
+   state hash. No fast-math (`-fno-fast-math -ffp-contract=off`, MSVC
+   `/fp:precise`), PCG32 RNG, FNV-1a hashing over canonical field order,
+   contact pairs solved in sorted `(i, j)` order.
+2. **Persistence without reset.** The Trunk is never reset for training;
+   forks are ephemeral and disposable. WAL + flight-recorder replays make
+   every tick auditable after the fact.
+3. **Physics-native perception.** Agents see a 512-byte egocentric
+   16³ occupancy cube plus optional 64×64 AVX2-packet raycasts — no
+   rendering pipeline in the loop.
+4. **Runtime-programmable reward.** A flat GoalVM descriptor (16 terms)
+   composes curricula at runtime; nothing reward-shaped is compiled in.
+5. **Verifiable plans.** A CEGIS-style blueprint gate runs plans on a
+   private fork before they touch the Trunk and returns deterministic
+   counterexamples (violations, witness hash, offending entity) for
+   Netron-AGI/Z3 repair loops.
+
+## 2. Architecture
+
+```
+include/nexus_world.h     flat C99 ABI v2, single source of truth (Obs 33,560 B, Action 52 B)
+include/nexus_shm.h       seqlock SHM snapshot bus contract (808 B snapshot)
+src/core/world.c          lifecycle, starter scene, step/batch, CoW forks, environment APIs
+src/core/arena.c          refcounted 16³ chunk page pool, CoW cloning, coord hash table
+src/core/determinism.c    PCG32, FNV-1a hash, hot-state/WAL/replay serialisation + audit
+src/core/shm_win32.c      lock-free seqlock SHM segment (Win32 + POSIX)
+src/sim/chunk_world.c     13 materials, sculpt/signal nets, cellular water/snow/fire,
+                          procedural terrain + structures, entity slab, rope pruning
+src/sim/xpbd_physics.c    XPBD @ 1/240 s, sleeping islands, weld-merge, ropes, 13 tools,
+                          wind/weather gusts, creatures, day/night drain, hazard+fire field
+src/sim/stress_shelter.c  load-propagation stress/fracture, CoM margins, ray-escape
+                          enclosure score, BFS egress
+src/sim/goal_vm.c         10 composable goal primitives, per-tick reward shaping
+src/perception/local_occ.c 512 B occ cube (+Octahedral normals) + proprio/telemetry assembly
+src/perception/raycast_avx2.c voxel DDA + AVX2 8-wide packet entity sweep (scalar fallback)
+src/verify/blueprint_gate.c fork-based pre-commit verification → counterexample report
+src/export/glb_writer.c   dependency-free binary glTF 2.0 export (greedy meshing)
+tools/nexus_cli.c         CLI front-end: hash / glb / audit / version
+viewer/win32_gl_viewer.c  optional read-only OpenGL viewer over SHM (Windows)
+python/nexus_env.py       ctypes + NumPy zero-copy single/batch envs, Gymnasium wrapper, SHM + replay helpers
+python/world_model.py     pixel-free latent world model (NumPy ridge + optional PyTorch) + surprise hook
+python/netron_bridge.py   constraint extraction + CEGIS hints (Z3 when present, Python otherwise)
+python/mcp_adapter.py     MCP-style tool dispatch over the Trunk (status/dream/verify/weather/worldgen…)
+tests/test_determinism.c  C gate (Milestone-0 contract + every subsystem)
+tests/bench_throughput.c  throughput budgets
+tests/test_python_smoke.py end-to-end Python/ctypes/Gym/MCP smoke
+examples/quickstart.py    blueprint → dream fork → world-model fit → GLB export, end to end
+examples/gym_random.py    200 random Gymnasium steps + rgb render
+```
+
+### Observation (33,560 bytes)
+
+| Field | Content |
+|---|---|
+| `depth[64×64]` | metric ray depth, `NW_FAR_DEPTH` = miss |
+| `normal_oct`, `semantic`, `stress_afford` | octahedral normals, material ids, stress/affordance nibbles |
+| `occ_16x16x16` | 512 B egocentric occupancy bitfield, bit = `lx + 16·ly + 256·lz` (water/fire occupy cells; powered doors don't) |
+| `proprio[48]` | yaw/pitch, pos, vel, grounded, held id/mass, energy, CoM margin, signal, tick/3600, forward, speed, **hazard+fire damage** [23], **sun elevation** [24], **inventory counts per material** [25..36], **weather enum/intensity** [37–38], **creature count** [39], **burning-cell count** [40] |
+| `telemetry[16]` | slip, peak stress, enclosure, hazard, ΔKE, min CoM margin, fractures, signal, defect distance, energy used, sleepers, held id, goal progress, entities above, peak tick, **lightning flash** [15] |
+
+### Action (52 bytes)
+
+`move[3]` (forward/strafe/jump), `look[2]`, `tool_param[4]`, `tool_op`
+(1 grab/drop · 2 spawn block · 3 sculpt voxel · 4 weld-merge · 5 wire
+signal · 6 repair stress · 7 rotate · 8 blast · 9 rope · 10 collect ·
+11 place-from-inventory · 12 spawn creature · 13 ignite), `signal_out`,
+`agent_id`. NaN/Inf actions are rejected with `NW_ERR_NAN_DETECTED`.
+
+## 3. Version history — everything that was built
+
+### v1 — Initial commit (`5489f33`)
+The original research-engine sketch and repository layout.
+
+### v2 — Clean engine kernel (`e48a7bc`)
+Full rewrite as a deterministic C99 core: pointer-free entity slab,
+refcounted CoW 16³ chunk pages, XPBD physics (1/240 s substeps, sleeping
+islands, compound weld-merge with recomputed inertia instead of exploding
+spring joints), structural stress with sustained-overload fracture
+(a 14-high wooden tower really crushes its base), shelter ray-escape
+score, 512 B occ cube, octahedral normals, GoalVM with 8 primitives,
+Live Trunk + Dreaming Forks, WAL flight recorder, hot-state snapshots,
+seqlock SHM bus, binary `.glb` export, blueprint gate with
+counterexamples, batched stepping for Python/PyTorch, and an explicit
+error-code ABI. **54 C checks.**
+
+### v2.1 — Signal networks, replay audit, greedy GLB (`065ee9d`)
+Per-voxel sensor→wire/actuator→door networks solved to a fixpoint each
+tick (derived field: CoW-safe, unhashed, rebuilt after load); door-aware
+raycast/occ; `NW_TOOL_ROTATE` quarter-turns; `nexus_world_replay_verify`
+with a config fingerprint for tamper auditing; greedy-meshed GLB export
+through the same public API. **64 C checks.**
+
+### v2.2 — Hazard, blast, restitution, CLI, Gymnasium (`8381c1f`)
+`NW_MAT_HAZARD` with adjacency damage (`proprio[23]`, fatal at 25);
+`NW_TOOL_BLAST` sphere carving with radius-scaled energy and impulse;
+per-material landing restitution with guaranteed settling;
+`tools/nexus_cli.c` (`hash/glb/audit/version`); `GymNexusEnv` passing
+Gymnasium `check_env`. **71 C checks.**
+
+### v2.3 — Ropes and water (`307e961`)
+XPBD taut-only rope joints (`NW_TOOL_ROPE`, grapple or block-to-block,
+hashed/serialised/fork-copied, pruned on fracture) and cellular flowing
+water (`NW_MAT_WATER`: down → down-diagonal → sideways-across-floor,
+tick-rotated) with buoyancy, drag and swim-up thrust via a per-tick
+cached submerged fraction. Per-chunk maintained cell counts keep tick
+solves O(1)-skip for empty pages. **75 C checks.**
+
+### v2.4 — Environment systems (`ecb4f3a`)
+Wind (`nexus_world_set_wind`, mass-scaled acceleration, storm gusts wake
+sleepers), a day/night clock (`nexus_world_set_time`, 3600 ticks/day;
+sun on `proprio[24]`; unsheltered nights drain through the damage
+channel with enclosure as insulation) and deterministic value-noise
+procedural terrain (`nexus_world_gen_terrain`, flattening near spawn).
+All hashed, serialised and fork-copied. **86 C checks.**
+
+### v3.0 — Fire, weather, creatures, inventory (`HEAD`)
+- **Materials:** `NW_MAT_FIRE` (cellular burning with per-voxel
+  burn-down timers — hashed and serialised sparsely with chunks;
+  deterministic wood→leaf spread probabilities; extinguished by
+  neighbouring water; damages the agent like hazard), `NW_MAT_LEAF`
+  (highly flammable foliage), `NW_MAT_SNOW` (granular solid that falls,
+  piles up and melts next to water).
+- **Weather:** clear/rain/storm/snow with intensity
+  (`nexus_world_set_weather`). Precipitation spawns real water/snow
+  voxels around the agent from the seeded PCG; storms add gusting wind
+  and lightning flashes (`telemetry[15]`, near-strikes damage exposed
+  agents); wet nights chill faster; cloud cover dims the sun channel.
+- **Creatures:** `NW_TOOL_SPAWN_CREATURE` spawns autonomous wandering
+  bodies whose heading derives deterministically from `(entity id,
+  tick phase)` — zero stored wander state, so forks/hot-loads agree.
+  They blended-steer, hop obstacles, feel wind and water, and are
+  counted on `proprio[39]`. The occ stamper gained a nearest-cell
+  fallback for sub-cell bodies.
+- **Inventory:** `NW_TOOL_COLLECT` harvests voxels within reach into
+  per-material counts (`proprio[25..36]`, hashed/serialised/copied);
+  `NW_TOOL_PLACE_INVENTORY` builds from stock only. `NW_TOOL_IGNITE`
+  lights wood/leaf targets.
+- **Structures:** `nexus_world_gen_structures` scatters trees, boulders,
+  ruined pillars and mounds over the current surface — deterministic
+  per seed, never overwrites existing voxels or the spawn area.
+- **GoalVM:** `INVENTORY_COUNT` and `CREATURE_NEAR` curriculum ops.
+  MCP gains `set_weather` / `gen_terrain` / `gen_structures`.
+  **108 C checks.**
+
+## 4. Determinism contract
+
+Hashed (FNV-1a 64) and serialised in hot-state/WAL: tick, RNG state,
+seed, yaw/pitch, signal/energy accounting, hazard damage, wind, time,
+**weather + lightning**, **inventory**, fractured count, goal descriptor,
+held link, every entity (adjacency-sorted slab order), rope joints, and
+every chunk page (coordinate order) including **sparse burn timers**.
+Recomputed on load (never serialised): maintained cell counts
+(water/snow/fire/conductors), the signal field, submerged fractions.
+
+Derived fields excluded from the hash hold no information that can't be
+rebuilt from the hashed state, which is what makes
+`save → steps → reload → replay ⇒ identical hash` hold exactly.
+
+One deliberate semantic: `sync_dirty_chunks` commits chunk pages plus
+energy/signal accounting back to the Trunk; **entity state is not merged
+there** (use hot-state transfer for full copies). This is documented in
+the header and covered by tests rather than hidden.
+
+## 5. Measured performance (2-core CI sandbox)
+
+`make` then `./build/bench_throughput` (starter scene + 12 blocks,
+4 XPBD substeps, `-O3 -mavx2 -fopenmp`). Expect ~3–6× on the target
+6C/12T 7535HS, especially batched.
+
+| Metric | Measured |
+|---|---|
+| physics + occ, single | ~20,350 steps/s |
+| physics + occ, batch ×12 | ~38,425 steps/s |
+| physics + 64×64 rays, single | ~481 steps/s |
+| physics + 64×64 rays, batch ×12 | ~1,100 steps/s |
+| CoW fork create+destroy | ~0.7 µs |
+| hot-state (starter world) | 21,958 B (burn timers are sparse) |
+| greedy `.glb` (starter world) | ~13.4 KB (naive meshing ≈ 1.0 MB) |
+
+## 6. Tests
+
+- **C gate:** `make test` — 108 checks covering the Milestone-0
+  determinism contract (54) through v3.0 systems (signals, doors,
+  replay audit, hazard, blast, restitution, ropes, water, wind,
+  day/night, terrain, inventory, fire spread/extinguish, rain/snow/
+  lightning, creatures, structures), plus SHM round-trip, NaN
+  rejection, batch≡single hashes and stress fracture. Growth:
+  54 → 64 → 71 → 75 → 86 → **108**.
+- **Python smoke:** `python3 tests/test_python_smoke.py` — ctypes/NumPy
+  zero-copy views, hot-state replay, fork CoW + sync, GoalVM, blueprint
+  gate, Netron bridge + CEGIS, GLB header/greedy vertex count, WAL and
+  replay audit, SHM, every v2.1–v3.0 subsystem through Python,
+  Gymnasium wrapper + `check_env`, CLI audit/hash, batch≡single,
+  world-model ridge + surprise, MCP dispatch (incl. weather/worldgen).
+- **Examples:** `examples/quickstart.py` (gate → dream → world model →
+  GLB) and `examples/gym_random.py` (200 random Gym steps + render).
+
+## 7. Honest limitations
+
+- Dynamics are axis-aligned boxes: no free-rotation integration
+  (compound bodies use union AABBs; ROTATE is a discrete quarter-turn).
+  Creatures are heading-steered AABBs, not articulated bodies.
+- Stress is a game-scale load model, not FEM.
+- Raycasts pass through water, fire and powered doors; the occ cube is
+  where fluids/flames are visible to agents.
+- Water/snow/fire flow only within allocated chunks (precipitation
+  allocates around the agent; the world cannot grow unboundedly).
+- Weather is area-local precipitation + global gusts — no cloud
+  simulation, no wind field transport of loose voxels beyond bodies.
+- Determinism is guaranteed per-platform (same compiler/flags word
+  sizes); hot-state/WAL byte formats change between minor versions —
+  always audit files exported by the current build.
+- The Win32/OpenGL viewer is Windows-only and was not exercised on CI;
+  CMakeLists is maintained but the sandbox verifies via `make`.
+- `sync_dirty_chunks` does not merge entity state, by design (§4).
+
+## 8. Suggested next steps
+
+1. Creature behaviours as GoalVM-driven policies (approach/hold/flee
+   headings from goal terms instead of hashed wandering).
+2. Thermal light/fire light channel in raycast shading; smoke voxels.
+3. Multi-agent support (second controlled entity sharing the slab).
+4. View-dependent occ cube rotation for non-agent viewpoints.
+5. Windows-side verification pass for the GL viewer + CMake build.
+
+---
+
+*Build:* `make` (no CMake required) · *Test:* `make test` ·
+*Bench:* `./build/bench_throughput` · *Python:* `python3 tests/test_python_smoke.py`

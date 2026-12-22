@@ -10,6 +10,7 @@
 #define NW_ENTITY_AGENT   0u
 #define NW_ENTITY_BLOCK   1u
 #define NW_ENTITY_COMPOUND 2u
+#define NW_ENTITY_CREATURE 3u /* autonomous wandering body (v3.0) */
 
 #define NW_FLAG_HELD     1u
 #define NW_FLAG_SLEEPING 2u
@@ -60,11 +61,15 @@ typedef struct NwChunk {
     uint8_t  sigvox[NW_CHUNK_VOXELS];    /* per-voxel signal level (derived,
                                           * recomputed each tick; not hashed
                                           * or serialised -- see chunk_world.c) */
+    uint8_t  burn[NW_CHUNK_VOXELS];      /* fire burn-down timer per voxel
+                                          * (v3.0; hashed + serialised sparse) */
     uint8_t  sig;                        /* sticky injector level of this chunk */
     uint8_t  dirty;                      /* modified since last sync */
     int32_t  refcount;                   /* worlds sharing this page */
     uint32_t water_count;                /* maintained by voxel_set (v2.3 perf) */
     uint32_t conductor_count;            /* wire+sensor+actuator cells */
+    uint32_t fire_count;                 /* burning cells (v3.0) */
+    uint32_t snow_count;                 /* settled/falling snow cells (v3.0) */
 } NwChunk;
 
 struct NexusWorld {
@@ -115,6 +120,10 @@ struct NexusWorld {
     float    hazard_proximity;  /* 1 while a hazard voxel touches the agent */
     float    wind[3];           /* environment wind acceleration (v2.4) */
     float    time_frac;         /* day/night clock 0..1 (v2.4) */
+    uint32_t weather;           /* NwWeather (v3.0) */
+    float    weather_intensity; /* 0..1 (v3.0) */
+    uint32_t lightning;         /* ticks of lightning flash remaining (v3.0) */
+    uint32_t inventory[NW_MAT_SNOW + 1]; /* collected voxel counts (v3.0) */
     uint32_t fractured_count;
     uint32_t last_fracture_id;
     uint32_t fractures_this_tick;
@@ -153,7 +162,10 @@ int      nw_chunk_solid_at(const NexusWorld *w, const NwChunk *c, int lx, int ly
 int      nw_signal_at(const NexusWorld *w, int32_t x, int32_t y, int32_t z);
 int      nw_door_powered(const NexusWorld *w, int32_t x, int32_t y, int32_t z);
 void     nw_update_signals(NexusWorld *w); /* per-voxel sensor/wire network solve */
-void     nw_update_water(NexusWorld *w);   /* cellular fluid flow (v2.3) */
+void     nw_update_water(NexusWorld *w);   /* cellular fluid flow (v2.3) + snow (v3.0) */
+void     nw_update_fire(NexusWorld *w);    /* cellular burning/spread (v3.0) */
+int      nw_burn_at(const NexusWorld *w, int32_t x, int32_t y, int32_t z);
+void     nw_set_burn(NexusWorld *w, int32_t x, int32_t y, int32_t z, uint8_t ticks);
 void     nw_prune_joints(NexusWorld *w);   /* drop ropes referencing dead entities */
 
 float nw_mat_density(uint32_t mat);

@@ -30,6 +30,7 @@ from nexus_env import (
 TOOLS = [
     "trunk_status", "fork_dream", "verify_blueprint", "step_trunk",
     "export_glb", "set_goal", "save_wal", "load_wal", "audit_replay",
+    "set_weather", "gen_terrain", "gen_structures",
 ]
 
 
@@ -69,6 +70,9 @@ class NexusMcpAdapter:
             "save_wal": self._save_wal,
             "load_wal": self._load_wal,
             "audit_replay": self._audit_replay,
+            "set_weather": self._set_weather,
+            "gen_terrain": self._gen_terrain,
+            "gen_structures": self._gen_structures,
         }.get(name)
         if handler is None:
             return {"error": f"unknown tool {name!r}", "tools": TOOLS}
@@ -161,6 +165,20 @@ class NexusMcpAdapter:
 
     def _audit_replay(self, args: Dict) -> Dict:
         return replay_verify(args["path"])
+
+    def _set_weather(self, args: Dict) -> Dict:
+        self.trunk.set_weather(int(args.get("weather", 0)),
+                               float(args.get("intensity", 1.0)))
+        return {"state_hash": self.trunk.state_hash()}
+
+    def _gen_terrain(self, args: Dict) -> Dict:
+        self.trunk.gen_terrain(int(args.get("seed", 1)),
+                               int(args.get("max_height", 4)))
+        return {"state_hash": self.trunk.state_hash()}
+
+    def _gen_structures(self, args: Dict) -> Dict:
+        self.trunk.gen_structures(int(args.get("seed", 1)))
+        return {"state_hash": self.trunk.state_hash()}
 
     # -- optional real MCP server -------------------------------------------
     def serve(self, host: str = "127.0.0.1", port: int = 8000):  # pragma: no cover

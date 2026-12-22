@@ -138,6 +138,37 @@ uint64_t h = nexus_world_state_hash(w);             // fork/replay audits
   network. Shelter score = fraction of 14 escape rays blocked within 4 m
   — survival pressure with real geometry behind it.
 
+## v3.0 upgrades
+
+- **Fire materials** (`NW_MAT_FIRE`, `NW_MAT_LEAF`, `NW_MAT_SNOW`):
+  cellular burning with per-voxel burn-down timers (sparse-hashed and
+  serialised with chunks). Fire spreads wood→leaf with deterministic
+  per-tick probabilities, drains the agent like hazard while adjacent,
+  and is extinguished by neighbouring water. Snow is a granular solid:
+  it falls, piles up, and melts next to water.
+- **Weather system** (`nexus_world_set_weather`): clear / rain / storm /
+  snow with intensity 0..1. Precipitation spawns real water/snow voxels
+  around the agent (seeded PCG, so replays match), storms add gusting
+  wind, lightning flashes (`telemetry[15]`, near-strikes damage exposed
+  agents), wet nights chill faster, and cloud cover dims the sun channel.
+- **Creature entities** (`NW_TOOL_SPAWN_CREATURE`): autonomous wandering
+  bodies whose heading is derived deterministically from `(id, tick phase)`
+  — no stored wander state, so forks and hot-loads agree. They hop
+  obstacles, feel wind/water, and are counted on `proprio[39]`.
+- **Inventory loop** (`NW_TOOL_COLLECT` / `NW_TOOL_PLACE_INVENTORY`):
+  harvest voxels within reach into per-material counts (exposed on
+  `proprio[25..36]`, hashed, serialised, fork-copied) and place them
+  back — no free sculpting required for honest building.
+- **Procedural structures** (`nexus_world_gen_structures`): trees,
+  boulders, ruined pillars and scatter mounds over the current surface,
+  deterministic per seed, never overwriting voxels or the spawn area.
+- **GoalVM +2 ops:** `INVENTORY_COUNT` (collect curriculum) and
+  `CREATURE_NEAR` (approach/companion tasks). MCP gains `set_weather`,
+  `gen_terrain`, `gen_structures` tools; the occ stamper now stamps
+  sub-cell bodies (creatures) via a nearest-cell fallback.
+- Test gate: 86 → **108 C checks**, Python smoke extended for every
+  system above. See `REPORT.md` for the full from-the-start report.
+
 ## v2.4 upgrades
 
 - **Environment systems:** wind (`nexus_world_set_wind`) applies a
@@ -228,12 +259,12 @@ target 6C/12T 7535HS:
 
 | Metric | Measured (sandbox) | Target (7535HS) |
 |---|---|---|
-| physics + 16³ occ, single | **18,839 steps/s** | 15k–40k+ |
-| physics + 16³ occ, batch ×12 | **36,133 steps/s** | — |
-| physics + 64×64 rays, single | 422 steps/s | 1.5k–6k+ (batch) |
-| physics + 64×64 rays, batch ×12 | 921 steps/s | frame-skip 2–4 ticks |
-| CoW fork create+destroy | 0.8 µs | hot slab ~64–256 KB |
-| hot-state (starter world) | 21,874 B | — |
+| physics + 16³ occ, single | **20,350 steps/s** | 15k–40k+ |
+| physics + 16³ occ, batch ×12 | **38,425 steps/s** | — |
+| physics + 64×64 rays, single | 481 steps/s | 1.5k–6k+ (batch) |
+| physics + 64×64 rays, batch ×12 | 1,100 steps/s | frame-skip 2–4 ticks |
+| CoW fork create+destroy | 0.7 µs | hot slab ~64–256 KB |
+| hot-state (starter world) | 21,958 B | — |
 
 Run `build/bench_throughput` on your machine for your numbers. The
 engine is CPU-only (0 MB VRAM headless), leaving the RTX 3050 4 GB
@@ -242,7 +273,7 @@ free for the PyTorch world model / policy.
 ## Tests
 
 ```sh
-make test                          # C: 86 checks (determinism kernel gate)
+make test                          # C: 108 checks (determinism kernel gate)
 ./build/bench_throughput           # budgets above, live
 python3 tests/test_python_smoke.py # ctypes/NumPy, batch, gate, GLB, WAL, MCP
 ```

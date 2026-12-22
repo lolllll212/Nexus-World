@@ -62,8 +62,17 @@ TOOL_REPAIR_STRESS = 6
 TOOL_ROTATE = 7
 TOOL_BLAST = 8
 TOOL_ROPE = 9
+TOOL_COLLECT = 10
+TOOL_PLACE_INVENTORY = 11
+TOOL_SPAWN_CREATURE = 12
+TOOL_IGNITE = 13
 
-MAT_EMPTY, MAT_STONE, MAT_WOOD, MAT_METAL, MAT_WIRE, MAT_SENSOR, MAT_ACTUATOR, MAT_DOOR, MAT_HAZARD, MAT_WATER = range(10)
+MAT_EMPTY, MAT_STONE, MAT_WOOD, MAT_METAL, MAT_WIRE, MAT_SENSOR, MAT_ACTUATOR, MAT_DOOR, MAT_HAZARD, MAT_WATER, MAT_FIRE, MAT_LEAF, MAT_SNOW = range(13)
+
+WEATHER_CLEAR = 0
+WEATHER_RAIN = 1
+WEATHER_STORM = 2
+WEATHER_SNOW = 3
 
 GOAL_REACH_POS = 1
 GOAL_STACK_HEIGHT = 2
@@ -73,6 +82,8 @@ GOAL_CARRY_TO_ZONE = 5
 GOAL_KEEP_STRESS_BELOW = 6
 GOAL_ACTIVATE_SIGNAL = 7
 GOAL_SURVIVE_TICKS = 8
+GOAL_INVENTORY_COUNT = 9
+GOAL_CREATURE_NEAR = 10
 
 VIOL_COM_UNSTABLE = 1 << 0
 VIOL_OVER_STRESS = 1 << 1
@@ -239,6 +250,10 @@ class _Lib:
         lib.nexus_world_set_time.argtypes = [P, ctypes.c_float]
         lib.nexus_world_gen_terrain.restype = ctypes.c_int
         lib.nexus_world_gen_terrain.argtypes = [P, ctypes.c_uint32, ctypes.c_uint32]
+        lib.nexus_world_set_weather.restype = ctypes.c_int
+        lib.nexus_world_set_weather.argtypes = [P, ctypes.c_uint32, ctypes.c_float]
+        lib.nexus_world_gen_structures.restype = ctypes.c_int
+        lib.nexus_world_gen_structures.argtypes = [P, ctypes.c_uint32]
         lib.nexus_world_reset.restype = ctypes.c_int
         lib.nexus_world_reset.argtypes = [P, ctypes.c_uint32, ctypes.c_uint32,
                                           ctypes.POINTER(NexusObs)]
@@ -506,6 +521,16 @@ class NexusWorld:
         """Procedural heightmap terrain over the platform region."""
         self._check(self._lib.lib.nexus_world_gen_terrain(
             self.handle, int(seed) & 0xFFFFFFFF, int(max_height) & 0xFFFFFFFF))
+
+    def set_weather(self, weather: int, intensity: float = 1.0):
+        """Weather system (WEATHER_CLEAR/RAIN/STORM/SNOW) + intensity 0..1."""
+        self._check(self._lib.lib.nexus_world_set_weather(
+            self.handle, int(weather) & 0xFFFFFFFF, ctypes.c_float(intensity)))
+
+    def gen_structures(self, seed: int):
+        """Scatter trees/boulders/ruins over the current voxel surface."""
+        self._check(self._lib.lib.nexus_world_gen_structures(
+            self.handle, int(seed) & 0xFFFFFFFF))
 
     # -- stepping ---------------------------------------------------------
     def step(self, action=None, *, vec=None, tool_op=TOOL_NONE, signal_out=0,

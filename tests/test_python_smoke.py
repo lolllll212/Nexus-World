@@ -218,6 +218,85 @@ def main():
         check(float(o["proprio"][23]) - d0 >= 3.0,
               "python unsheltered midnight drains agent")
 
+    # v3.0 systems: inventory, fire, weather, creatures, structures
+    with NexusWorld(seed=81) as w:
+        w.reset(81)
+        w.step(tool_op=ne.TOOL_SCULPT_VOXEL,
+               vec=[0, 0, 0, 0, 0, 1, 0, 0, ne.MAT_STONE])
+        o = w.step(tool_op=ne.TOOL_COLLECT,
+                   vec=[0, 0, 0, 0, 0, 1, 0, 0, 0])
+        inv_stone = float(o["proprio"][25])
+        cube = occ_to_cube(o["occ"]).copy()
+        check(inv_stone == 1.0 and not cube[9, 8, 8],
+              "python COLLECT harvests into inventory")
+        o = w.step(tool_op=ne.TOOL_PLACE_INVENTORY,
+                   vec=[0, 0, 0, 0, 0, 1, 0, 0, ne.MAT_STONE])
+        cube = occ_to_cube(o["occ"]).copy()
+        check(float(o["proprio"][25]) == 0.0 and cube[9, 8, 8],
+              "python PLACE_INVENTORY consumes stock")
+
+    with NexusWorld(seed=82) as w:
+        w.reset(82)
+        w.step(tool_op=ne.TOOL_SCULPT_VOXEL,
+               vec=[0, 0, 0, 0, 0, -2, 0, -2, ne.MAT_WOOD])
+        w.step(tool_op=ne.TOOL_SCULPT_VOXEL,
+               vec=[0, 0, 0, 0, 0, -2, 1, -2, ne.MAT_LEAF])
+        w.step(tool_op=ne.TOOL_IGNITE,
+               vec=[0, 0, 0, 0, 0, -2, 0, -2, 0])
+        o = None
+        for _ in range(90):
+            o = w.step([0, 0, 0, 0, 0, 0, 0, 0, 0])
+        cube = occ_to_cube(o["occ"]).copy()
+        check(not cube[6, 9, 6] and cube[6, 8, 6],
+              "python fire spreads wood->leaf, leaf burns out")
+
+    with NexusWorld(seed=83) as w:
+        w.reset(83)
+        w.set_weather(ne.WEATHER_RAIN, 1.0)
+        o = None
+        for _ in range(120):
+            o = w.step([0, 0, 0, 0, 0, 0, 0, 0, 0])
+        cube = occ_to_cube(o["occ"]).copy()
+        pooled = int(cube[10:16, 8, 0:4].sum())
+        check(pooled > 0 and float(o["proprio"][37]) == ne.WEATHER_RAIN,
+              "python rain falls, pools, and reports in proprio")
+
+    with NexusWorld(seed=85) as w:
+        w.reset(85)
+        starter = {(0, 2), (1, 2), (0, 3), (-3, 3), (4, 2), (4, 3), (-6, -2)}
+
+        def creature_centroid(occ):
+            c = occ_to_cube(occ).copy()
+            pts = [(x - 8, z - 8) for x in range(16) for z in range(16)
+                   if c[x, 8, z] and (x - 8, z - 8) not in starter]
+            if not pts:
+                return None
+            return (sum(p[0] for p in pts) / len(pts),
+                    sum(p[1] for p in pts) / len(pts))
+
+        o = w.step(tool_op=ne.TOOL_SPAWN_CREATURE,
+                   vec=[0, 0, 0, 0, 0, -2, 0, -8, 0])
+        c0 = creature_centroid(o["occ"])
+        ncr = float(o["proprio"][39])
+        for _ in range(120):
+            o = w.step([0, 0, 0, 0, 0, 0, 0, 0, 0])
+        c1 = creature_centroid(o["occ"])
+        check(ncr == 1.0 and c0 is not None and c1 is not None and c0 != c1,
+              "python creature spawns and wanders")
+
+    sh = {}
+    for tag, sseed in (("terr", None), ("s_a", 777), ("s_b", 777), ("s_c", 778)):
+        with NexusWorld(seed=86) as w:
+            w.reset(86)
+            w.gen_terrain(555, 3)
+            if sseed is not None:
+                w.gen_structures(sseed)
+            w.step([0, 0, 0, 0, 0, 0, 0, 0, 0])
+            sh[tag] = w.state_hash()
+    check(sh["s_a"] != sh["terr"] and sh["s_a"] == sh["s_b"]
+          and sh["s_a"] != sh["s_c"],
+          "python structures deterministic per seed")
+
     # Gymnasium wrapper (only when gymnasium is installed)
     try:
         import gymnasium as gym  # noqa: F401
@@ -303,6 +382,9 @@ def main():
         check(dream["ok"] and dream["result"]["steps"] == 10, "mcp fork_dream runs in fork")
         ver = ad.call_tool("verify_blueprint", {"plan": []})
         check(ver["ok"] and ver["result"]["passed"], "mcp verify_blueprint passes clean")
+        wth = ad.call_tool("set_weather", {"weather": ne.WEATHER_RAIN, "intensity": 0.5})
+        gen = ad.call_tool("gen_terrain", {"seed": 5, "max_height": 2})
+        check(wth["ok"] and gen["ok"], "mcp set_weather + gen_terrain dispatch")
 
     print()
     if FAILS:

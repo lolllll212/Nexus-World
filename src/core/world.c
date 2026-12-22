@@ -83,6 +83,10 @@ void nw_posture_reset_telemetry(NexusWorld *w)
     w->hazard_proximity = 0;
     w->wind[0] = w->wind[1] = w->wind[2] = 0.0f;
     w->time_frac = 0.3f; /* morning */
+    w->weather = NW_WEATHER_CLEAR;
+    w->weather_intensity = 0.0f;
+    w->lightning = 0;
+    memset(w->inventory, 0, sizeof(w->inventory));
     w->fractured_count = 0;
     w->last_fracture_id = 0;
     w->fractures_this_tick = 0;
@@ -215,6 +219,24 @@ NwStatus nexus_world_set_time(NexusWorld *w, float day_frac)
     day_frac -= floorf(day_frac);
     if (day_frac < 0.0f) day_frac = 0.0f;
     w->time_frac = day_frac;
+    return NW_OK;
+}
+
+NwStatus nexus_world_set_weather(NexusWorld *w, uint32_t weather, float intensity)
+{
+    if (!w) return NW_ERR_INVALID_ARG;
+    if (weather > NW_WEATHER_SNOW) {
+        nw_set_error(w, "unknown weather system");
+        return NW_ERR_INVALID_ARG;
+    }
+    if (!nw_finite_f(intensity)) {
+        nw_set_error(w, "weather intensity is not finite");
+        return NW_ERR_NAN_DETECTED;
+    }
+    if (intensity < 0.0f) intensity = 0.0f;
+    if (intensity > 1.0f) intensity = 1.0f;
+    w->weather = weather;
+    w->weather_intensity = intensity;
     return NW_OK;
 }
 
@@ -377,6 +399,10 @@ NwStatus nexus_world_fork(const NexusWorld *trunk, NexusWorld **out_fork)
     f->hazard_proximity = src->hazard_proximity;
     memcpy(f->wind, src->wind, sizeof(f->wind));
     f->time_frac = src->time_frac;
+    f->weather = src->weather;
+    f->weather_intensity = src->weather_intensity;
+    f->lightning = src->lightning;
+    memcpy(f->inventory, src->inventory, sizeof(f->inventory));
     f->fractured_count = src->fractured_count;
     f->last_fracture_id = src->last_fracture_id;
     f->has_held = src->has_held;

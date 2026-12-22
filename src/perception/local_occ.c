@@ -40,16 +40,30 @@ void nw_build_occ(const NexusWorld *w, NexusObs *obs)
         if (x1 > 15) x1 = 15;
         if (y1 > 15) y1 = 15;
         if (z1 > 15) z1 = 15;
-        for (lz = z0; lz <= z1; lz++)
-        for (ly = y0; ly <= y1; ly++)
-        for (lx = x0; lx <= x1; lx++) {
-            float cx = (float)(bx + lx) + 0.5f;
-            float cy = (float)(by + ly) + 0.5f;
-            float cz = (float)(bz + lz) + 0.5f;
-            if (cx >= e->pos[0] - e->half[0] && cx <= e->pos[0] + e->half[0] &&
-                cy >= e->pos[1] - e->half[1] && cy <= e->pos[1] + e->half[1] &&
-                cz >= e->pos[2] - e->half[2] && cz <= e->pos[2] + e->half[2])
-                occ_set_bit(obs, (int)lx, (int)ly, (int)lz);
+        {
+            int stamped = 0;
+            for (lz = z0; lz <= z1; lz++)
+            for (ly = y0; ly <= y1; ly++)
+            for (lx = x0; lx <= x1; lx++) {
+                float cx = (float)(bx + lx) + 0.5f;
+                float cy = (float)(by + ly) + 0.5f;
+                float cz = (float)(bz + lz) + 0.5f;
+                if (cx >= e->pos[0] - e->half[0] && cx <= e->pos[0] + e->half[0] &&
+                    cy >= e->pos[1] - e->half[1] && cy <= e->pos[1] + e->half[1] &&
+                    cz >= e->pos[2] - e->half[2] && cz <= e->pos[2] + e->half[2]) {
+                    occ_set_bit(obs, (int)lx, (int)ly, (int)lz);
+                    stamped = 1;
+                }
+            }
+            if (!stamped) { /* sub-cell body straddling corners (v3.0):
+                              stamp the cell containing its centre */
+                int32_t clx = (int32_t)floorf(e->pos[0]) - bx;
+                int32_t cly = (int32_t)floorf(e->pos[1]) - by;
+                int32_t clz = (int32_t)floorf(e->pos[2]) - bz;
+                if (clx >= 0 && clx <= 15 && cly >= 0 && cly <= 15 &&
+                    clz >= 0 && clz <= 15)
+                    occ_set_bit(obs, (int)clx, (int)cly, (int)clz);
+            }
         }
     }
     /* voxels: walk only chunks overlapping the cube (no per-cell hash) */
@@ -75,8 +89,8 @@ void nw_build_occ(const NexusWorld *w, NexusObs *obs)
                         int mat;
                         if (ox < 0 || ox > 15) continue;
                         mat = c->vox[lx + 16 * lz + 256 * ly];
-                        if (mat == NW_MAT_WATER
-                                ? 1 /* fluid occupies its cell in the cube */
+                        if (mat == NW_MAT_WATER || mat == NW_MAT_FIRE
+                                ? 1 /* fluid/flames occupy their cell in the cube */
                                 : mat == NW_MAT_DOOR
                                 ? !nw_door_powered(w, cx * 16 + lx, cy * 16 + ly, cz * 16 + lz)
                                 : nw_mat_solid_for_chunk(w, c, mat))
@@ -211,7 +225,26 @@ void nw_fill_obs(NexusWorld *w, NexusObs *obs, uint32_t obs_flags,
     }
     pr[19] = sqrtf(a->vel[0]*a->vel[0] + a->vel[1]*a->vel[1] + a->vel[2]*a->vel[2]);
     pr[23] = w->hazard_damage; /* v2.2: accumulated hazard damage (25 = fatal) */
-    pr[24] = sinf(6.2831853f * w->time_frac); /* v2.4: sun elevation */
+    { /* v2.4 sun elevation, dimmed by cloud cover (v3.0) */
+        float sun = sinf(6.2831853f * w->time_frac);
+        float cloud = 0.0f;
+        if (w->weather == NW_WEATHER_RAIN) cloud = 0.3f;
+        else if (w->weather == NW_WEATHER_STORM) cloud = 0.6f;
+        else if (w->weather == NW_WEATHER_SNOW) cloud = 0.15f;
+        pr[24] = sun * (1.0f - cloud * w->weather_intensity);
+    }
+    { /* v3.0 inventory + weather + population channels */
+        uint32_t mi, ci, creatures = 0, fires = 0;
+        for (mi = 1; mi <= NW_MAT_SNOW; mi++)
+            pr[24 + mi] = (float)w->inventory[mi];
+        pr[37] = (float)w->weather;
+        pr[38] = w->weather_intensity;
+        for (ci = 1; ci < w->entity_count; ci++)
+            if (w->entities[ci].kind == NW_ENTITY_CREATURE) creatures++;
+        pr[39] = (float)creatures;
+        for (ci = 0; ci < w->chunk_count; ci++) fires += w->chunks[ci]->fire_count;
+        pr[40] = (float)fires;
+    }
     /* pr[20..22] last move input is not retained by the sim tick; reserved */
 
     te = obs->telemetry;
@@ -238,7 +271,7 @@ void nw_fill_obs(NexusWorld *w, NexusObs *obs, uint32_t obs_flags,
     te[12] = w->goal.term_count ? w->goal_progress[0] : 0.0f;
     te[13] = (float)above_agent;
     te[14] = w->peak_stress_tick;
-    te[15] = 0.0f;
+    te[15] = (float)w->lightning / 6.0f; /* v3.0 lightning flash 0..1 */
     (void)k;
 
     obs->reward = reward_accum;

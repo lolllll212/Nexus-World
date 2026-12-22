@@ -112,6 +112,9 @@ uint64_t nw_hash_world(const NexusWorld *w)
     fnv_f32(&f, w->hazard_damage);
     fnv_f32(&f, w->wind[0]); fnv_f32(&f, w->wind[1]); fnv_f32(&f, w->wind[2]);
     fnv_f32(&f, w->time_frac);
+    fnv_u32(&f, w->weather); fnv_f32(&f, w->weather_intensity);
+    fnv_u32(&f, w->lightning);
+    { uint32_t mi; for (mi = 0; mi <= NW_MAT_SNOW; mi++) fnv_u32(&f, w->inventory[mi]); }
     fnv_u32(&f, w->fractured_count);
     fnv_u32(&f, w->entity_count);
     for (i = 0; i < w->entity_count; i++) {
@@ -141,6 +144,11 @@ uint64_t nw_hash_world(const NexusWorld *w)
                 for (k = 0; k < 3; k++) fnv_u32(&f, (uint32_t)c->c[k]);
                 fnv_u32(&f, c->sig);
                 fnv_bytes(&f, c->vox, NW_CHUNK_VOXELS);
+                if (c->fire_count) { /* sparse burn timers (v3.0) */
+                    uint32_t vi;
+                    for (vi = 0; vi < NW_CHUNK_VOXELS; vi++)
+                        if (c->burn[vi]) { fnv_u32(&f, vi); fnv_u32(&f, c->burn[vi]); }
+                }
             }
             free(sorted);
         }
@@ -230,6 +238,9 @@ size_t nw_serialize_hot(const NexusWorld *w, void *dst, size_t cap)
     wr_f32(&wr, w->hazard_damage);
     wr_f32(&wr, w->wind[0]); wr_f32(&wr, w->wind[1]); wr_f32(&wr, w->wind[2]);
     wr_f32(&wr, w->time_frac);
+    wr_u32(&wr, w->weather); wr_f32(&wr, w->weather_intensity);
+    wr_u32(&wr, w->lightning);
+    for (i = 0; i <= NW_MAT_SNOW; i++) wr_u32(&wr, w->inventory[i]);
     wr_u32(&wr, w->fractured_count); wr_u32(&wr, w->last_fracture_id);
     /* goal */
     wr_u32(&wr, w->goal.term_count); wr_u32(&wr, w->goal.max_ticks);
@@ -251,6 +262,17 @@ size_t nw_serialize_hot(const NexusWorld *w, void *dst, size_t cap)
         for (k = 0; k < 3; k++) wr_i32(&wr, c->c[k]);
         wr_u8(&wr, c->sig); wr_u8(&wr, c->dirty);
         wr_bytes(&wr, c->vox, NW_CHUNK_VOXELS);
+        { /* sparse burn timers (v3.0) */
+            uint32_t vi, nb = 0;
+            for (vi = 0; vi < NW_CHUNK_VOXELS; vi++)
+                if (c->burn[vi] && c->vox[vi] == NW_MAT_FIRE) nb++;
+            wr_u32(&wr, nb);
+            for (vi = 0; vi < NW_CHUNK_VOXELS; vi++)
+                if (c->burn[vi] && c->vox[vi] == NW_MAT_FIRE) {
+                    wr_u32(&wr, vi);
+                    wr_u8(&wr, c->burn[vi]);
+                }
+        }
     }
     /* rope joints (v2.3) */
     wr_u32(&wr, w->joint_count);
@@ -282,6 +304,17 @@ NwStatus nw_deserialize_hot(NexusWorld *w, const void *src, size_t len)
     w->wind[0] = rd_f32(&rd); w->wind[1] = rd_f32(&rd); w->wind[2] = rd_f32(&rd);
     w->time_frac = rd_f32(&rd);
     if (!(w->time_frac >= 0.0f && w->time_frac < 1.0f)) w->time_frac = 0.3f;
+    w->weather = rd_u32(&rd);
+    if (w->weather > NW_WEATHER_SNOW) w->weather = NW_WEATHER_CLEAR;
+    w->weather_intensity = rd_f32(&rd);
+    if (!(w->weather_intensity >= 0.0f)) w->weather_intensity = 0.0f;
+    if (w->weather_intensity > 1.0f) w->weather_intensity = 1.0f;
+    w->lightning = rd_u32(&rd);
+    if (w->lightning > 60u) w->lightning = 0;
+    for (i = 0; i <= NW_MAT_SNOW; i++) {
+        w->inventory[i] = rd_u32(&rd);
+        if (w->inventory[i] > 999u) w->inventory[i] = 999u;
+    }
     w->fractured_count = rd_u32(&rd); w->last_fracture_id = rd_u32(&rd);
     memset(&w->goal, 0, sizeof(w->goal));
     w->goal.term_count = rd_u32(&rd); w->goal.max_ticks = rd_u32(&rd);
@@ -326,11 +359,26 @@ NwStatus nw_deserialize_hot(NexusWorld *w, const void *src, size_t len)
         {
             uint32_t vi;
             c->water_count = 0; c->conductor_count = 0;
+            c->fire_count = 0; c->snow_count = 0;
             for (vi = 0; vi < NW_CHUNK_VOXELS; vi++) {
                 uint8_t m = c->vox[vi];
                 if (m == NW_MAT_WATER) c->water_count++;
+                else if (m == NW_MAT_FIRE) c->fire_count++;
+                else if (m == NW_MAT_SNOW) c->snow_count++;
                 else if (m == NW_MAT_WIRE || m == NW_MAT_SENSOR || m == NW_MAT_ACTUATOR)
                     c->conductor_count++;
+            }
+        }
+        { /* sparse burn timers (v3.0) */
+            uint32_t nb = rd_u32(&rd), bi;
+            if (!rd.err && nb <= NW_CHUNK_VOXELS) {
+                for (bi = 0; bi < nb; bi++) {
+                    uint32_t idx = rd_u32(&rd);
+                    uint8_t b = rd_u8(&rd);
+                    if (idx < NW_CHUNK_VOXELS) c->burn[idx] = b;
+                }
+            } else if (!rd.err) {
+                rd.err = 1;
             }
         }
         if (rd.err) { nw_chunk_release(c); nw_set_error(w, "truncated hot-state chunk"); return NW_ERR_INVALID_ARG; }
