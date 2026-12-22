@@ -81,6 +81,8 @@ void nw_posture_reset_telemetry(NexusWorld *w)
     w->energy_used = 0;
     w->hazard_damage = 0;
     w->hazard_proximity = 0;
+    w->wind[0] = w->wind[1] = w->wind[2] = 0.0f;
+    w->time_frac = 0.3f; /* morning */
     w->fractured_count = 0;
     w->last_fracture_id = 0;
     w->fractures_this_tick = 0;
@@ -189,6 +191,30 @@ NwStatus nexus_world_set_goal(NexusWorld *w, const NexusGoalDesc *goal)
         }
     }
     nw_goal_reset_baseline(w);
+    return NW_OK;
+}
+
+NwStatus nexus_world_set_wind(NexusWorld *w, float x, float y, float z)
+{
+    if (!w) return NW_ERR_INVALID_ARG;
+    if (!nw_finite_f(x) || !nw_finite_f(y) || !nw_finite_f(z)) {
+        nw_set_error(w, "wind vector is not finite");
+        return NW_ERR_NAN_DETECTED;
+    }
+    w->wind[0] = x; w->wind[1] = y; w->wind[2] = z;
+    return NW_OK;
+}
+
+NwStatus nexus_world_set_time(NexusWorld *w, float day_frac)
+{
+    if (!w) return NW_ERR_INVALID_ARG;
+    if (!nw_finite_f(day_frac)) {
+        nw_set_error(w, "day_frac is not finite");
+        return NW_ERR_NAN_DETECTED;
+    }
+    day_frac -= floorf(day_frac);
+    if (day_frac < 0.0f) day_frac = 0.0f;
+    w->time_frac = day_frac;
     return NW_OK;
 }
 
@@ -349,6 +375,8 @@ NwStatus nexus_world_fork(const NexusWorld *trunk, NexusWorld **out_fork)
     f->energy_used = src->energy_used;
     f->hazard_damage = src->hazard_damage;
     f->hazard_proximity = src->hazard_proximity;
+    memcpy(f->wind, src->wind, sizeof(f->wind));
+    f->time_frac = src->time_frac;
     f->fractured_count = src->fractured_count;
     f->last_fracture_id = src->last_fracture_id;
     f->has_held = src->has_held;

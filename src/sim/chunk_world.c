@@ -389,6 +389,70 @@ static void water_move(NexusWorld *w, int32_t x, int32_t y, int32_t z,
     (void)nw_voxel_set(w, x, y, z, NW_MAT_EMPTY);
 }
 
+/* ------------------------------------------------------- terrain gen */
+static uint64_t sm64(uint64_t x)
+{
+    x += 0x9E3779B97F4A7C15ULL;
+    x = (x ^ (x >> 30)) * 0xBF58476D1CE4E5B9ULL;
+    x = (x ^ (x >> 27)) * 0x94D049BB133111EBULL;
+    return x ^ (x >> 31);
+}
+static int floordivn(int32_t v, int32_t d)
+{
+    return (v >= 0) ? (v / d) : -(((-v) + d - 1) / d);
+}
+static float terrain_grid(uint32_t seed, int32_t gx, int32_t gz, uint32_t maxh)
+{
+    uint64_t h = sm64((uint64_t)seed * 0xD6E8FEB86659FD93ULL +
+                      (uint64_t)(uint32_t)gx * 0x9E3779B1ULL +
+                      (uint64_t)(uint32_t)gz * 0xC2B2AE3DULL);
+    return (float)(h % (uint64_t)(maxh + 1));
+}
+
+NwStatus nexus_world_gen_terrain(NexusWorld *w, uint32_t seed, uint32_t max_height)
+{
+    int32_t x, z;
+    int32_t y;
+    if (!w) return NW_ERR_INVALID_ARG;
+    if (max_height > 4) max_height = 4;
+    for (z = -16; z < 16; z++) {
+        for (x = -16; x < 16; x++) {
+            int32_t gx = floordivn(x, 4), gz = floordivn(z, 4);
+            float fx = (float)(x - gx * 4) / 4.0f;
+            float fz = (float)(z - gz * 4) / 4.0f;
+            float sx = fx * fx * (3.0f - 2.0f * fx);
+            float sz = fz * fz * (3.0f - 2.0f * fz);
+            float h00 = terrain_grid(seed, gx, gz, max_height);
+            float h10 = terrain_grid(seed, gx + 1, gz, max_height);
+            float h01 = terrain_grid(seed, gx, gz + 1, max_height);
+            float h11 = terrain_grid(seed, gx + 1, gz + 1, max_height);
+            float hgt = (h00 * (1.0f - sx) + h10 * sx) * (1.0f - sz) +
+                        (h01 * (1.0f - sx) + h11 * sx) * sz;
+            float dcx = (float)x + 0.5f, dcz = (float)z + 0.5f;
+            float dist = sqrtf(dcx * dcx + dcz * dcz);
+            int32_t h;
+            if (dist < 3.0f) {
+                h = 0;
+            } else if (dist < 6.0f) {
+                float f = (dist - 3.0f) / 3.0f;
+                f = f * f * (3.0f - 2.0f * f);
+                h = (int32_t)(hgt * f + 0.5f);
+            } else {
+                h = (int32_t)(hgt + 0.5f);
+            }
+            if (h < 0) h = 0;
+            if (h > (int32_t)max_height) h = (int32_t)max_height;
+            for (y = -1; y <= (int32_t)max_height; y++) {
+                uint32_t mat = (y < 0 || y < h) ? NW_MAT_STONE : NW_MAT_EMPTY;
+                (void)nw_voxel_set(w, x, y, z, mat);
+            }
+        }
+    }
+    nw_update_signals(w);
+    nw_update_stress(w);
+    return NW_OK;
+}
+
 void nw_update_water(NexusWorld *w)
 {
     WaterCell *cells = NULL;

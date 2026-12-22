@@ -280,6 +280,13 @@ static void physics_substep(NexusWorld *w, const NexusAction *act, float h)
                         e->vel[1] += 25.0f * h * sub; /* swim up thrust */
                 } else if (e->vel[1] < 0.0f) e->vel[1] = 0.0f;
             } else {
+                /* wind (v2.4): acceleration scaled by area/mass proxy */
+                float wa = 6.0f / (e->mass > 0.1f ? e->mass : 0.1f);
+                if (wa > 1.5f) wa = 1.5f;
+                if (wa < 0.05f) wa = 0.05f;
+                e->vel[0] += w->wind[0] * wa * h;
+                e->vel[1] += w->wind[1] * wa * h;
+                e->vel[2] += w->wind[2] * wa * h;
                 e->vel[1] -= NW_GRAVITY * gscale * h;
                 if (sub > 0.05f) {
                     float dragf = 1.0f - 4.0f * h * sub;
@@ -408,9 +415,11 @@ void nw_physics_tick(NexusWorld *w, const NexusAction *act, float dt)
      * supported flag refresh) */
     {
         uint32_t i;
+        float wmag2 = w->wind[0]*w->wind[0] + w->wind[1]*w->wind[1] + w->wind[2]*w->wind[2];
         for (i = 1; i < w->entity_count; i++) {
             NwEntity *e = &w->entities[i];
-            if ((e->flags & NW_FLAG_SLEEPING) && !check_supported(w, e))
+            if ((e->flags & NW_FLAG_SLEEPING) &&
+                (!check_supported(w, e) || wmag2 > 225.0f)) /* storm wakes sleepers */
                 e->flags &= ~NW_FLAG_SLEEPING;
         }
     }
@@ -438,6 +447,15 @@ void nw_physics_tick(NexusWorld *w, const NexusAction *act, float dt)
                     }
         if (w->hazard_proximity) w->hazard_damage += 0.25f;
     }
+    /* day/night thermal drain (v2.4): unsheltered nights chill the agent;
+     * enclosure (this tick's ray-escape score) is the insulation. */
+    {
+        float sun = sinf(6.2831853f * w->time_frac);
+        if (sun < 0.0f && w->enclosure_score < 0.5f)
+            w->hazard_damage += 0.05f * (-sun) * (1.0f - w->enclosure_score);
+    }
+    w->time_frac += 1.0f / 3600.0f; /* one full day = 3600 ticks = 60 s */
+    if (w->time_frac >= 1.0f) w->time_frac -= 1.0f;
 }
 
 /* ---------------------------------------------------------------- tools */

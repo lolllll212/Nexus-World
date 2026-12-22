@@ -113,6 +113,8 @@ struct NexusWorld {
     float    energy_used;
     float    hazard_damage;     /* accumulated adjacent-hazard damage (v2.2) */
     float    hazard_proximity;  /* 1 while a hazard voxel touches the agent */
+    float    wind[3];           /* environment wind acceleration (v2.4) */
+    float    time_frac;         /* day/night clock 0..1 (v2.4) */
     uint32_t fractured_count;
     uint32_t last_fracture_id;
     uint32_t fractures_this_tick;

@@ -211,6 +211,7 @@ void nw_fill_obs(NexusWorld *w, NexusObs *obs, uint32_t obs_flags,
     }
     pr[19] = sqrtf(a->vel[0]*a->vel[0] + a->vel[1]*a->vel[1] + a->vel[2]*a->vel[2]);
     pr[23] = w->hazard_damage; /* v2.2: accumulated hazard damage (25 = fatal) */
+    pr[24] = sinf(6.2831853f * w->time_frac); /* v2.4: sun elevation */
     /* pr[20..22] last move input is not retained by the sim tick; reserved */
 
     te = obs->telemetry;

@@ -110,6 +110,8 @@ uint64_t nw_hash_world(const NexusWorld *w)
     fnv_f32(&f, w->signal_sticky);
     fnv_f32(&f, w->energy_used);
     fnv_f32(&f, w->hazard_damage);
+    fnv_f32(&f, w->wind[0]); fnv_f32(&f, w->wind[1]); fnv_f32(&f, w->wind[2]);
+    fnv_f32(&f, w->time_frac);
     fnv_u32(&f, w->fractured_count);
     fnv_u32(&f, w->entity_count);
     for (i = 0; i < w->entity_count; i++) {
@@ -226,6 +228,8 @@ size_t nw_serialize_hot(const NexusWorld *w, void *dst, size_t cap)
     wr_f32(&wr, w->yaw); wr_f32(&wr, w->pitch);
     wr_f32(&wr, w->signal_sticky); wr_f32(&wr, w->energy_used);
     wr_f32(&wr, w->hazard_damage);
+    wr_f32(&wr, w->wind[0]); wr_f32(&wr, w->wind[1]); wr_f32(&wr, w->wind[2]);
+    wr_f32(&wr, w->time_frac);
     wr_u32(&wr, w->fractured_count); wr_u32(&wr, w->last_fracture_id);
     /* goal */
     wr_u32(&wr, w->goal.term_count); wr_u32(&wr, w->goal.max_ticks);
@@ -275,6 +279,9 @@ NwStatus nw_deserialize_hot(NexusWorld *w, const void *src, size_t len)
     w->yaw = rd_f32(&rd); w->pitch = rd_f32(&rd);
     w->signal_sticky = rd_f32(&rd); w->energy_used = rd_f32(&rd);
     w->hazard_damage = rd_f32(&rd); w->hazard_proximity = 0;
+    w->wind[0] = rd_f32(&rd); w->wind[1] = rd_f32(&rd); w->wind[2] = rd_f32(&rd);
+    w->time_frac = rd_f32(&rd);
+    if (!(w->time_frac >= 0.0f && w->time_frac < 1.0f)) w->time_frac = 0.3f;
     w->fractured_count = rd_u32(&rd); w->last_fracture_id = rd_u32(&rd);
     memset(&w->goal, 0, sizeof(w->goal));
     w->goal.term_count = rd_u32(&rd); w->goal.max_ticks = rd_u32(&rd);

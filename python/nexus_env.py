@@ -232,6 +232,13 @@ class _Lib:
         lib.nexus_world_destroy.restype = None
         lib.nexus_world_set_goal.restype = ctypes.c_int
         lib.nexus_world_set_goal.argtypes = [P, ctypes.POINTER(NexusGoalDesc)]
+        lib.nexus_world_set_wind.restype = ctypes.c_int
+        lib.nexus_world_set_wind.argtypes = [P, ctypes.c_float, ctypes.c_float,
+                                             ctypes.c_float]
+        lib.nexus_world_set_time.restype = ctypes.c_int
+        lib.nexus_world_set_time.argtypes = [P, ctypes.c_float]
+        lib.nexus_world_gen_terrain.restype = ctypes.c_int
+        lib.nexus_world_gen_terrain.argtypes = [P, ctypes.c_uint32, ctypes.c_uint32]
         lib.nexus_world_reset.restype = ctypes.c_int
         lib.nexus_world_reset.argtypes = [P, ctypes.c_uint32, ctypes.c_uint32,
                                           ctypes.POINTER(NexusObs)]
@@ -483,6 +490,22 @@ class NexusWorld:
     def set_goal(self, goal: NexusGoalDesc):
         self._check(self._lib.lib.nexus_world_set_goal(
             self.handle, ctypes.byref(goal)))
+
+    # -- environment (v2.4) -------------------------------------------------
+    def set_wind(self, x: float, y: float, z: float):
+        """Wind acceleration vector in m/s^2."""
+        self._check(self._lib.lib.nexus_world_set_wind(
+            self.handle, ctypes.c_float(x), ctypes.c_float(y), ctypes.c_float(z)))
+
+    def set_time(self, day_frac: float):
+        """Day/night clock: 0=sunrise, .25=noon, .5=sunset, .75=midnight."""
+        self._check(self._lib.lib.nexus_world_set_time(
+            self.handle, ctypes.c_float(day_frac)))
+
+    def gen_terrain(self, seed: int, max_height: int = 4):
+        """Procedural heightmap terrain over the platform region."""
+        self._check(self._lib.lib.nexus_world_gen_terrain(
+            self.handle, int(seed) & 0xFFFFFFFF, int(max_height) & 0xFFFFFFFF))
 
     # -- stepping ---------------------------------------------------------
     def step(self, action=None, *, vec=None, tool_op=TOOL_NONE, signal_out=0,

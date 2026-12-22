@@ -173,6 +173,51 @@ def main():
         check(not cube[8, 11, 11] and cube[8, 8, 11],
               "python water falls into basin and pools")
 
+    # Environment systems (v2.4): terrain gen, wind, day/night drain
+    th = {}
+    for tag, tseed in (("a", 1234), ("b", 1234), ("c", 999)):
+        with NexusWorld(seed=71) as w:
+            w.reset(71)
+            w.gen_terrain(tseed, 4)
+            o = w.step([0, 0, 0, 0, 0, 0, 0, 0, 0])
+            # snapshot values now: obs dict views are overwritten by step()
+            th[tag] = (w.state_hash(), occ_to_cube(o["occ"]).copy())
+    cube = th["a"][1]
+    tall = any(cube[wx + 8, wy + 8, wz + 8]
+               for wx in range(-8, 8) for wz in range(-8, 8)
+               if wx * wx + wz * wz >= 36
+               for wy in range(2, 6))
+    check(tall, "python terrain far columns rise above y=1")
+    check(th["a"][0] == th["b"][0], "python terrain same seed -> same hash")
+    check(th["a"][0] != th["c"][0], "python terrain different seed -> different hash")
+
+    with NexusWorld(seed=72) as w:
+        w.reset(72)
+        w.step(tool_op=ne.TOOL_SPAWN_BLOCK,
+               vec=[0, 0, 0, 0, 0, -6, 0, -8, ne.MAT_WOOD])
+        for _ in range(60):
+            w.step([0, 0, 0, 0, 0, 0, 0, 0, 0])
+        w.set_wind(30.0, 0.0, 0.0)
+        o = None
+        for _ in range(240):
+            o = w.step([0, 0, 0, 0, 0, 0, 0, 0, 0])
+        cube = occ_to_cube(o["occ"]).copy()
+        row = [lx for lx in range(16) if cube[lx, 8, 2]]  # world y=0, z=-6
+        check(bool(row) and max(row) - 8 >= -3,
+              "python storm wind blows loose block +X")
+
+    with NexusWorld(seed=73) as w:
+        w.reset(73)
+        w.set_time(0.75)
+        o = w.step([0, 0, 0, 0, 0, 0, 0, 0, 0])
+        sun = float(o["proprio"][24])
+        d0 = float(o["proprio"][23])
+        check(sun < -0.9, "python midnight sun channel ~ -1")
+        for _ in range(100):
+            o = w.step([0, 0, 0, 0, 0, 0, 0, 0, 0])
+        check(float(o["proprio"][23]) - d0 >= 3.0,
+              "python unsheltered midnight drains agent")
+
     # Gymnasium wrapper (only when gymnasium is installed)
     try:
         import gymnasium as gym  # noqa: F401

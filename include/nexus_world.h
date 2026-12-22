@@ -145,7 +145,8 @@ typedef struct NexusWorld NexusWorld;
  *                   [12] energy remaining  [13] agent support (CoM) margin
  *                   [14] signal level  [15] tick/3600  [16..17] fwd x,z
  *                   [18] pitch sin  [19] speed  [20..22] last move input
- *                   [23] accumulated hazard damage (25 = fatal)  [24..47] reserved 0
+ *                   [23] accumulated hazard damage (25 = fatal)
+ *                   [24] sun elevation sin(2pi*day_frac) (v2.4)  [25..47] reserved 0
  *   telemetry[16]   [0] slip impulse  [1] peak stress ratio  [2] enclosure
  *                   [3] hazard (max(1-enclosure, hazard-adjacency))  [4] delta kinetic energy
  *                   [5] min CoM margin (world)  [6] fracture count
@@ -260,6 +261,16 @@ NW_API uint64_t    nexus_world_state_hash(const NexusWorld *w);
 /* Netron-AGI physics shield: runs `plan` on a private fork, never mutates *w. */
 NW_API NwStatus    nexus_world_verify_blueprint(const NexusWorld *w, const NexusAction *plan,
                                                 uint32_t plan_len, NexusVerifyReport *out_report);
+
+/* Environment systems (v2.4): wind acceleration vector (m/s^2, applied
+ * mass-scaled to loose blocks; strong wind wakes sleepers) and the
+ * day/night clock (frac 0=sunrise .25=noon .5=sunset .75=midnight;
+ * unsheltered nights drain hazard damage). */
+NW_API NwStatus    nexus_world_set_wind(NexusWorld *w, float x, float y, float z);
+NW_API NwStatus    nexus_world_set_time(NexusWorld *w, float day_frac);
+/* Procedural heightmap terrain over the starter platform region
+ * ([-16,16)^2, flattened near spawn). Deterministic in (seed,max_height). */
+NW_API NwStatus    nexus_world_gen_terrain(NexusWorld *w, uint32_t seed, uint32_t max_height);
 
 /* Persistence, flight-recorder replay & glTF export */
 NW_API NwStatus    nexus_world_save_wal(const NexusWorld *w, const char *path);

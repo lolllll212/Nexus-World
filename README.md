@@ -91,8 +91,8 @@ uint64_t h = nexus_world_state_hash(w);             // fork/replay audits
 | `core/arena.c` | refcounted 4 KiB voxel-chunk page pool, CoW cloning, coord hash table |
 | `core/determinism.c` | PCG32 RNG, FNV-1a 64 state hash, field-wise hot-state/WAL/replay serialisation |
 | `core/shm_win32.c` | lock-free seqlock SHM snapshot segment (Win32 + POSIX) |
-| `sim/chunk_world.c` | sparse 16³ chunks, 8 materials, sculpt/signal voxel logic, entity slab |
-| `sim/xpbd_physics.c` | XPBD positional dynamics @ 1/240 s, sleeping islands, tools (grab/spawn/sculpt/**weld-merge**/wire/repair) |
+| `sim/chunk_world.c` | sparse 16³ chunks, 10 materials, sculpt/signal voxel logic, flowing water, procedural terrain, entity slab |
+| `sim/xpbd_physics.c` | XPBD positional dynamics @ 1/240 s, sleeping islands, tools (grab/spawn/sculpt/**weld-merge**/wire/repair/blast/rope), wind + day/night drain |
 | `sim/stress_shelter.c` | top-down load propagation → stress ratio → fracture; CoM margins; ray-escape enclosure; BFS egress |
 | `sim/goal_vm.c` | 8 composable goal primitives evaluated per tick (see header) |
 | `perception/raycast_avx2.c` | voxel DDA + entity slab sweep with AVX2 8-wide packet path (scalar fallback) |
@@ -137,6 +137,26 @@ uint64_t h = nexus_world_state_hash(w);             // fork/replay audits
   fixpoint each tick (v2.1); a WIRE_SIGNAL action injects into its chunk's
   network. Shelter score = fraction of 14 escape rays blocked within 4 m
   — survival pressure with real geometry behind it.
+
+## v2.4 upgrades
+
+- **Environment systems:** wind (`nexus_world_set_wind`) applies a
+  mass-scaled acceleration to loose blocks (light bodies blow away,
+  metal barely creeps); storm-strength gusts (|w| > 15 m/s) wake
+  sleeping islands each tick. A **day/night clock**
+  (`nexus_world_set_time`, one day = 3600 ticks = 60 s at 60 Hz) exposes
+  sun elevation on `proprio[24]` and drains unsheltered agents at night
+  through the hazard-damage channel — the ray-escape enclosure score is
+  the insulation, so building shelter is survival (tested: open agent
+  takes ~4.6 damage/100 ticks at midnight, stone-ring shelter ~0).
+- **Procedural terrain** (`nexus_world_gen_terrain(seed, max_height)`):
+  deterministic value-noise heightmap (splitmix64 lattice) over the
+  starter platform region, flattened near spawn so episodes stay fair;
+  same seed ⇒ identical state hash (tested in C and Python).
+- Wind/time are hashed, serialised in hot-state/WAL, and copied by
+  forks — environment state is part of the deterministic contract.
+- Test gate: 75 → **86 C checks**, Python smoke extended (terrain
+  determinism, wind displacement, night drain).
 
 ## v2.3 upgrades
 
@@ -208,12 +228,12 @@ target 6C/12T 7535HS:
 
 | Metric | Measured (sandbox) | Target (7535HS) |
 |---|---|---|
-| physics + 16³ occ, single | **33,737 steps/s** | 15k–40k+ |
-| physics + 16³ occ, batch ×12 | **53,820 steps/s** | — |
-| physics + 64×64 rays, single | 637 steps/s | 1.5k–6k+ (batch) |
-| physics + 64×64 rays, batch ×12 | 1,302 steps/s | frame-skip 2–4 ticks |
-| CoW fork create+destroy | 0.5 µs | hot slab ~64–256 KB |
-| hot-state (starter world) | 21,850 B | — |
+| physics + 16³ occ, single | **18,839 steps/s** | 15k–40k+ |
+| physics + 16³ occ, batch ×12 | **36,133 steps/s** | — |
+| physics + 64×64 rays, single | 422 steps/s | 1.5k–6k+ (batch) |
+| physics + 64×64 rays, batch ×12 | 921 steps/s | frame-skip 2–4 ticks |
+| CoW fork create+destroy | 0.8 µs | hot slab ~64–256 KB |
+| hot-state (starter world) | 21,874 B | — |
 
 Run `build/bench_throughput` on your machine for your numbers. The
 engine is CPU-only (0 MB VRAM headless), leaving the RTX 3050 4 GB
@@ -222,7 +242,7 @@ free for the PyTorch world model / policy.
 ## Tests
 
 ```sh
-make test                          # C: 75 checks (determinism kernel gate)
+make test                          # C: 86 checks (determinism kernel gate)
 ./build/bench_throughput           # budgets above, live
 python3 tests/test_python_smoke.py # ctypes/NumPy, batch, gate, GLB, WAL, MCP
 ```
@@ -249,7 +269,10 @@ ROTATE tool is a discrete quarter-turn); stress is a game-scale load
 model, not FEM; raycasts pass through water (no refraction/surface
 hits); water flows only within already-allocated chunks; determinism
 hashes are guaranteed per-platform (same compiler/flags), which is
-exactly what fork/replay audits need.
+exactly what fork/replay audits need. Wind uses a cheap area/mass proxy
+(not per-face aerodynamics) and terrain generation covers the starter
+platform region only; the day/night cycle is a 60-second stylised clock,
+not astronomy.
 
 ## Repo layout
 

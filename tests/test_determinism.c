@@ -89,6 +89,18 @@ static void rope_trial(int do_rope, NexusObs *obs)
     nexus_world_destroy(w);
 }
 
+/* World gust cell (wx,wy,wz) in an occ cube observation. */
+static int occ_bit(const NexusObs *o, int wx, int wy, int wz)
+{
+    int lx = wx - ((int)floorf(o->proprio[2]) - 8);
+    int ly = wy - ((int)floorf(o->proprio[3]) - 8);
+    int lz = wz - ((int)floorf(o->proprio[4]) - 8);
+    int bit;
+    if (lx < 0 || lx >= 16 || ly < 0 || ly >= 16 || lz < 0 || lz >= 16) return 0;
+    bit = lx + 16 * ly + 256 * lz;
+    return (int)((o->occ_16x16x16[bit / 64] >> (bit % 64)) & 1ULL);
+}
+
 int main(void)
 {
     NexusObs *obs = obs_new();
@@ -600,6 +612,128 @@ int main(void)
         CHECK(((obs->occ_16x16x16[bit_pool / 64] >> (bit_pool % 64)) & 1ULL),
               "water pools in the basin cell");
         nexus_world_destroy(ww);
+    }
+
+    /* Procedural terrain (v2.4): same seed -> identical hash; different
+     * seed -> different world; far columns actually rise above y=1. */
+    {
+        uint64_t th1, th2, th3;
+        int tall = 0, wx, wy, wz;
+        NexusWorld *wt;
+        NexusAction a;
+        wt = make_world(71);
+        (void)nexus_world_reset(wt, 71, NW_OBS_FLAG_OCC_ONLY, obs);
+        CHECK(nexus_world_gen_terrain(wt, 1234u, 4u) == NW_OK, "gen_terrain ok");
+        memset(&a, 0, sizeof(a));
+        (void)nexus_world_step(wt, &a, 1, NW_OBS_FLAG_OCC_ONLY, obs);
+        th1 = nexus_world_state_hash(wt);
+        for (wz = -8; wz < 8; wz++)
+            for (wx = -8; wx < 8; wx++) {
+                if (wx * wx + wz * wz < 36) continue;
+                for (wy = 2; wy <= 5; wy++)
+                    if (occ_bit(obs, wx, wy, wz)) tall = 1;
+            }
+        printf("     terrain: tall-far-cells present=%d hash=%016llx\n",
+               tall, (unsigned long long)th1);
+        CHECK(tall, "terrain far columns rise above y=1 (heightmap varies)");
+        nexus_world_destroy(wt);
+        wt = make_world(71);
+        (void)nexus_world_reset(wt, 71, NW_OBS_FLAG_OCC_ONLY, obs);
+        (void)nexus_world_gen_terrain(wt, 1234u, 4u);
+        memset(&a, 0, sizeof(a));
+        (void)nexus_world_step(wt, &a, 1, NW_OBS_FLAG_OCC_ONLY, obs);
+        th2 = nexus_world_state_hash(wt);
+        CHECK(th2 == th1, "same terrain seed reproduces identical hash");
+        nexus_world_destroy(wt);
+        wt = make_world(71);
+        (void)nexus_world_reset(wt, 71, NW_OBS_FLAG_OCC_ONLY, obs);
+        (void)nexus_world_gen_terrain(wt, 999u, 4u);
+        memset(&a, 0, sizeof(a));
+        (void)nexus_world_step(wt, &a, 1, NW_OBS_FLAG_OCC_ONLY, obs);
+        th3 = nexus_world_state_hash(wt);
+        CHECK(th3 != th1, "different terrain seed gives a different world");
+        nexus_world_destroy(wt);
+    }
+
+    /* Wind (v2.4): a settled loose wood block is blown +X across the row
+     * z=-6 (which starts empty); calm control stays put. */
+    {
+        int trial;
+        for (trial = 0; trial < 2; trial++) {
+            NexusWorld *ww2 = make_world(72);
+            NexusAction a;
+            int maxx = -999, x;
+            (void)nexus_world_reset(ww2, 72, NW_OBS_FLAG_OCC_ONLY, obs);
+            memset(&a, 0, sizeof(a));
+            a.tool_op = NW_TOOL_SPAWN_BLOCK;
+            a.tool_param[0] = -6.0f; a.tool_param[2] = -8.0f; a.tool_param[3] = 2.0f; /* wood at (-6,0,-6) */
+            (void)nexus_world_step(ww2, &a, 1, NW_OBS_FLAG_OCC_ONLY, obs);
+            for (t = 0; t < 60; t++) {
+                memset(&a, 0, sizeof(a));
+                (void)nexus_world_step(ww2, &a, 1, NW_OBS_FLAG_OCC_ONLY, obs);
+            }
+            if (trial == 1)
+                CHECK(nexus_world_set_wind(ww2, 30.0f, 0.0f, 0.0f) == NW_OK, "set_wind ok");
+            for (t = 0; t < 240; t++) {
+                memset(&a, 0, sizeof(a));
+                (void)nexus_world_step(ww2, &a, 1, NW_OBS_FLAG_OCC_ONLY, obs);
+            }
+            for (x = -8; x < 8; x++)
+                if (occ_bit(obs, x, 0, -6)) maxx = x;
+            printf("     wind trial %d: max x in row z=-6 -> %d\n", trial, maxx);
+            if (trial == 0)
+                CHECK(maxx <= -6, "control: calm block stays at spawn");
+            else
+                CHECK(maxx >= -3, "storm wind blows loose block across the ground");
+            nexus_world_destroy(ww2);
+        }
+    }
+
+    /* Day/night (v2.4): midnight sun channel reads ~-1; unsheltered
+     * agent takes thermal drain, a stone-ring shelter mostly prevents it. */
+    {
+        NexusWorld *wn = make_world(73);
+        NexusAction a;
+        float d0;
+        int dx, dz, lvl;
+        (void)nexus_world_reset(wn, 73, NW_OBS_FLAG_OCC_ONLY, obs);
+        CHECK(nexus_world_set_time(wn, 0.75f) == NW_OK, "set_time ok");
+        memset(&a, 0, sizeof(a));
+        (void)nexus_world_step(wn, &a, 1, NW_OBS_FLAG_OCC_ONLY, obs);
+        d0 = obs->proprio[23];
+        CHECK(obs->proprio[24] < -0.9f, "midnight sun elevation channel ~ -1");
+        for (t = 0; t < 100; t++) {
+            memset(&a, 0, sizeof(a));
+            (void)nexus_world_step(wn, &a, 1, NW_OBS_FLAG_OCC_ONLY, obs);
+        }
+        printf("     night open: damage %.2f -> %.2f\n", d0, obs->proprio[23]);
+        CHECK(obs->proprio[23] - d0 >= 3.0f, "unsheltered midnight drains the agent");
+        nexus_world_destroy(wn);
+        /* sheltered twin: two stone rings around the agent, then midnight */
+        wn = make_world(73);
+        (void)nexus_world_reset(wn, 73, NW_OBS_FLAG_OCC_ONLY, obs);
+        for (lvl = 1; lvl <= 2; lvl++)
+            for (dz = -1; dz <= 1; dz++)
+                for (dx = -1; dx <= 1; dx++) {
+                    if (!dx && !dz) continue;
+                    memset(&a, 0, sizeof(a));
+                    a.tool_op = NW_TOOL_SCULPT_VOXEL;
+                    a.tool_param[0] = (float)dx; a.tool_param[1] = (float)lvl;
+                    a.tool_param[2] = (float)dz; a.tool_param[3] = 1.0f;
+                    (void)nexus_world_step(wn, &a, 1, NW_OBS_FLAG_OCC_ONLY, obs);
+                }
+        (void)nexus_world_set_time(wn, 0.75f);
+        memset(&a, 0, sizeof(a));
+        (void)nexus_world_step(wn, &a, 1, NW_OBS_FLAG_OCC_ONLY, obs);
+        d0 = obs->proprio[23];
+        for (t = 0; t < 100; t++) {
+            memset(&a, 0, sizeof(a));
+            (void)nexus_world_step(wn, &a, 1, NW_OBS_FLAG_OCC_ONLY, obs);
+        }
+        printf("     night sheltered: damage %.2f -> %.2f enclosure=%.2f\n",
+               d0, obs->proprio[23], obs->telemetry[2]);
+        CHECK(obs->proprio[23] - d0 <= 1.0f, "stone shelter largely prevents night drain");
+        nexus_world_destroy(wn);
     }
 
     /* Stress fracture: a tall wood tower must crush its base eventually.
