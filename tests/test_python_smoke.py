@@ -330,6 +330,25 @@ def main():
               and after["chunk_lookups"] > before["chunk_lookups"],
               "python perf_stats counters advance (20 substeps / 10 ticks)")
 
+    # Godot bridge dispatch (transport-agnostic core of the Godot UI)
+    import tempfile as _tf
+    from godot_bridge import Bridge as _GodotBridge
+    with _tf.TemporaryDirectory() as _td:
+        _b = _GodotBridge(seed=11, godot_dir=_td)
+        try:
+            _st = _b.handle({"cmd": "status"})
+            check(_st["ok"] and len(_st["occ_bits"]) == 4096,
+                  "godot bridge status carries occ bitstring")
+            _r = _b.handle({"cmd": "apply_prototype", "name": "tower"})
+            check(_r["ok"] and _r["cells"] == 6,
+                  "godot bridge apply_prototype stamps tower")
+            _r = _b.handle({"cmd": "save_prototype", "name": "smoke_home"})
+            _r = _b.handle({"cmd": "list_prototypes"})
+            check("smoke_home" in _r["user"],
+                  "godot bridge save/list user prototype")
+        finally:
+            _b.close()
+
     # Gymnasium wrapper (only when gymnasium is installed)
     try:
         import gymnasium as gym  # noqa: F401

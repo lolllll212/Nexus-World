@@ -4,7 +4,7 @@
 calibrated for a Ryzen 5 7535HS / 16 GB DDR5 / RTX 3050 4 GB machine.*
 
 This report documents everything implemented in the repository from the
-first commit (`5489f33`, v1) through v3.1, the current HEAD of
+first commit (`5489f33`, v1) through v3.2, the current HEAD of
 `arena/bfe34841-nexus-world`.
 
 ---
@@ -165,7 +165,7 @@ All hashed, serialised and fork-copied. **86 C checks.**
   MCP gains `set_weather` / `gen_terrain` / `gen_structures`.
   **108 C checks.**
 
-### v3.1 — Optimization, tuning, diagnostics (current HEAD)
+### v3.1 — Optimization, tuning, diagnostics
 - **Allocation-free steady state:** per-world grow-once scratch buffers
   (`nw_scratch`) replace per-tick malloc/free in stress, signal solve,
   cellular water/fire, state-hash chunk sorting, and egress BFS.
@@ -182,6 +182,32 @@ All hashed, serialised and fork-copied. **86 C checks.**
   `nexus_world_perf_stats` cumulative diagnostics (substeps, chunk
   lookups/hits, raycasts, signal cells, stress supports) — the counters
   make the optimizations above directly measurable. **119 C checks.**
+
+### v3.2 — Godot UI (current HEAD)
+- **`godot/` project** (Godot 4.x): main scene whose UI is built in
+  code — 3D viewport (world hot-reloaded from bridge-exported
+  `world.glb` via `GLTFDocument`, orbit/follow camera), top status bar
+  (tick/hash/revision, reset/step/auto-run), Environment panel
+  (weather, gravity, wind, time-of-day), World Generation panel
+  (terrain + structures by seed), **Create Objects panel** (material
+  picker, target offsets, and one button per engine tool incl.
+  creature spawning and blast radius), telemetry/perf readouts, and
+  an egocentric occupancy minimap with height-slice selection.
+- **Prototype library ("Nexus memory"):** built-in templates
+  (shelter/house/tower/bridge/tree/campfire) stamped at the agent as
+  sculpt action sequences, plus user prototypes captured from live
+  voxels (`nw_voxel_get` via ctypes) around the agent's feet and
+  stored as JSON under `godot/prototypes/` — Nexus can build, save,
+  and re-stamp structures while a human watches in the viewport.
+- **`python/godot_bridge.py`:** persistent Trunk served over localhost
+  TCP (newline-delimited JSON). Every response is a full status
+  snapshot (tick, hex hash, agent pose, proprio/telemetry, 16³ occ as
+  a 4096-char bitstring, weather/gravity/substeps/perf, world
+  revision); structural commands re-export the GLB. Dispatch unit
+  tests + a real socket round-trip live in
+  `tests/test_godot_bridge.py`; smoke covers the dispatch core.
+  The Godot client itself requires Godot 4.x to run (not available in
+  the CI sandbox — bridge side is fully tested here).
 
 ## 4. Determinism contract
 

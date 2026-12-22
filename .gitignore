@@ -9,3 +9,4 @@ __pycache__/
 *.glb
 !tests/*.glb
 .venv/
+world.glb

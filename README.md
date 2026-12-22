@@ -138,6 +138,23 @@ uint64_t h = nexus_world_state_hash(w);             // fork/replay audits
   network. Shelter score = fraction of 14 escape rays blocked within 4 m
   — survival pressure with real geometry behind it.
 
+## v3.2 — Godot UI (`godot/`)
+
+A proper Godot 4.x front-end for the live Trunk (see `godot/README.md`):
+3D viewport with the world hot-reloaded from the bridge-exported
+`world.glb`, orbit/follow camera, environment controls (weather,
+gravity, wind, time-of-day), terrain/structure generation by seed, a
+Create Objects panel exposing every engine tool (spawn/sculpt/collect/
+place/ignite/creature/blast/rope/grab/weld/rotate/repair/wire), live
+telemetry + perf readouts and an egocentric occupancy minimap — plus a
+**prototype library**: stamp built-in templates (shelter, house, tower,
+bridge, tree, campfire) or Nexus-saved structures at the agent, and
+capture the voxels around the agent as new reusable prototypes.
+Everything runs through `python/godot_bridge.py` (localhost TCP,
+newline-JSON): start the bridge, open `godot/project.godot`, press
+Play. Bridge dispatch + socket round-trip are covered by
+`tests/test_godot_bridge.py` and the Python smoke.
+
 ## v3.1 upgrades — optimization & tuning
 
 - **Zero steady-state tick allocations:** per-world grow-once scratch
@@ -333,7 +350,8 @@ include/nexus_shm.h          SHM snapshot bus contract
 src/{core,sim,perception,verify,export}/
 viewer/win32_gl_viewer.c     optional read-only GL viewer (Windows)
 tools/nexus_cli.c            hash/glb/audit CLI front-end
-python/{nexus_env,world_model,netron_bridge,mcp_adapter}.py
+python/{nexus_env,world_model,netron_bridge,mcp_adapter,godot_bridge}.py
+godot/                     Godot 4.x UI project (3D Trunk + prototypes)
 tests/test_determinism.c  tests/bench_throughput.c  tests/test_python_smoke.py
 examples/quickstart.py
 CMakeLists.txt  Makefile (no-CMake fallback)
