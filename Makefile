@@ -40,7 +40,7 @@ else
   LIBFLAGS := -shared -DNEXUS_WORLD_BUILD_DLL
 endif
 
-all: $(LIB) build/test_determinism build/bench_throughput
+all: $(LIB) build/test_determinism build/bench_throughput build/nexus_cli
 
 $(LIB): $(OBJ) | build
 	$(CC) $(CFLAGS) $(LIBFLAGS) -o $@ $(OBJ) $(LDFLAGS)
@@ -51,6 +51,9 @@ build/test_determinism: tests/test_determinism.c $(LIB) | build
 build/bench_throughput: tests/bench_throughput.c $(LIB) | build
 	$(CC) $(CFLAGS) -Iinclude -o $@ $< -Lbuild -lnexus_world $(LDFLAGS) -Wl,-rpath,'$$ORIGIN'
 
+build/nexus_cli: tools/nexus_cli.c $(LIB) | build
+	$(CC) $(CFLAGS) -Iinclude -o $@ $< -Lbuild -lnexus_world $(LDFLAGS) -Wl,-rpath,'$$ORIGIN'
+
 %.o: %.c include/nexus_world.h include/nexus_shm.h src/internal.h | build
 	$(CC) $(CFLAGS) -Iinclude -DNEXUS_WORLD_BUILD_DLL -c -o $@ $<
 
@@ -58,7 +61,7 @@ build:
 	mkdir -p build
 
 clean:
-	rm -f $(OBJ) $(LIB) build/test_determinism build/bench_throughput
+	rm -f $(OBJ) $(LIB) build/test_determinism build/bench_throughput build/nexus_cli
 
 test: all
 	./build/test_determinism

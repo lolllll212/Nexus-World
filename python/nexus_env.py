@@ -60,8 +60,9 @@ TOOL_WELD_MERGE = 4
 TOOL_WIRE_SIGNAL = 5
 TOOL_REPAIR_STRESS = 6
 TOOL_ROTATE = 7
+TOOL_BLAST = 8
 
-MAT_EMPTY, MAT_STONE, MAT_WOOD, MAT_METAL, MAT_WIRE, MAT_SENSOR, MAT_ACTUATOR, MAT_DOOR = range(8)
+MAT_EMPTY, MAT_STONE, MAT_WOOD, MAT_METAL, MAT_WIRE, MAT_SENSOR, MAT_ACTUATOR, MAT_DOOR, MAT_HAZARD = range(9)
 
 GOAL_REACH_POS = 1
 GOAL_STACK_HEIGHT = 2
@@ -781,6 +782,102 @@ class NexusEnv(NexusWorld):
             "(viewer/win32_gl_viewer.c) for rendering")
 
 
+# --------------------------------------------------------------------------
+# Gymnasium wrapper (optional dependency; NexusEnv above remains the
+# dependency-free fallback with the same semantics)
+# --------------------------------------------------------------------------
+try:
+    import gymnasium as _gym
+except Exception:  # pragma: no cover - exercised only without gymnasium
+    _gym = None
+
+if _gym is not None:
+    class GymNexusEnv(_gym.Env):
+        """Standard Gymnasium env: Dict(occ, proprio, telemetry) obs,
+        Box(11) action ([move3, look2, tool_xyz, tool_material, tool_op,
+        signal] -- indices 9/10 optional, else use env.tool_op)."""
+
+        metadata = {"render_modes": ["rgb_array"]}
+
+        def __init__(self, seed: int = 1, *,
+                     obs_flags: int = NW_OBS_FLAG_OCC_ONLY, frame_skip: int = 1,
+                     tool_op: int = TOOL_NONE, signal_out: int = 0,
+                     render_mode: Optional[str] = None, **world_kw):
+            super().__init__()
+            self.render_mode = render_mode
+            self._seed = int(seed)
+            self.obs_flags = int(obs_flags)
+            self.frame_skip = int(frame_skip)
+            self.tool_op = int(tool_op)
+            self.signal_out = int(signal_out)
+            self.world = NexusWorld(self._seed, **world_kw)
+            self._last: Optional[Dict] = None
+            self.action_space = _gym.spaces.Box(
+                low=-1.0, high=1.0, shape=(11,), dtype=np.float32)
+            self.observation_space = _gym.spaces.Dict({
+                "occ": _gym.spaces.Box(
+                    low=np.zeros(NW_LOCAL_OCC_WORDS, dtype=np.uint64),
+                    high=np.full(NW_LOCAL_OCC_WORDS, np.iinfo(np.uint64).max,
+                                 dtype=np.uint64),
+                    dtype=np.uint64),
+                "proprio": _gym.spaces.Box(-np.inf, np.inf,
+                                           shape=(NW_PROPRIO_DIM,), dtype=np.float32),
+                "telemetry": _gym.spaces.Box(-np.inf, np.inf,
+                                             shape=(NW_TELEMETRY_DIM,), dtype=np.float32),
+            })
+
+        def _pack(self, obs: Dict) -> Dict[str, np.ndarray]:
+            # copies: the C buffer is reused by the next step
+            return {
+                "occ": np.array(obs["occ"], dtype=np.uint64),
+                "proprio": np.array(obs["proprio"], dtype=np.float32),
+                "telemetry": np.array(obs["telemetry"], dtype=np.float32),
+            }
+
+        def reset(self, *, seed=None, options=None):
+            super().reset(seed=seed)
+            s = int(seed) if seed is not None else int(
+                self.np_random.integers(0, 2 ** 31 - 1))
+            obs = self.world.reset(s, obs_flags=self.obs_flags)
+            self._last = obs
+            return self._pack(obs), {"state_hash": int(obs["state_hash"]),
+                                     "tick": int(obs["tick"])}
+
+        def step(self, action):
+            a = np.asarray(action, dtype=np.float32)
+            tool_op = int(a[9]) if a.shape[0] > 9 else self.tool_op
+            signal = int(a[10]) if a.shape[0] > 10 else self.signal_out
+            obs = self.world.step(a[:9], tool_op=tool_op, signal_out=signal,
+                                  frame_skip=self.frame_skip,
+                                  obs_flags=self.obs_flags)
+            self._last = obs
+            dr = int(obs["done_reason"])
+            return (self._pack(obs), float(obs["reward"]),
+                    dr == 1, dr == 3,
+                    {"done_reason": dr, "state_hash": int(obs["state_hash"]),
+                     "tick": int(obs["tick"])})
+
+        def render(self):
+            if self.render_mode != "rgb_array":
+                raise NotImplementedError(
+                    "GymNexusEnv only supports render_mode='rgb_array' "
+                    "(top-down occupancy projection); use export_glb for 3D")
+            if self._last is None:
+                return np.zeros((64, 64, 3), dtype=np.uint8)
+            cube = occ_to_cube(np.asarray(self._last["occ"]))     # [x,y,z]
+            top = cube.any(axis=1)                                # [x,z]
+            img = np.zeros((16, 16, 3), dtype=np.uint8)
+            img[top] = (40, 180, 210)
+            img[8, 8] = (235, 80, 60)                             # agent cell
+            return np.kron(img.transpose(1, 0, 2), np.ones((4, 4, 1), np.uint8))
+
+        def close(self):
+            self.world.close()
+            super().close()
+else:  # pragma: no cover
+    GymNexusEnv = None  # type: ignore
+
+
 __all__ = [
     "NexusWorld", "NexusEnv", "NexusBatchEnv", "NexusObs", "NexusAction",
     "NexusGoalDesc", "NexusGoalTerm", "NexusVerifyReport", "VerifyReport",
@@ -788,5 +885,5 @@ __all__ = [
     "NW_OBS_FLAG_OCC_ONLY", "NW_OBS_FLAG_FULL_RAY", "NW_OBS_FLAG_RECORD",
     "TOOL_NONE", "TOOL_GRAB_DROP", "TOOL_SPAWN_BLOCK", "TOOL_SCULPT_VOXEL",
     "TOOL_WELD_MERGE", "TOOL_WIRE_SIGNAL", "TOOL_REPAIR_STRESS", "TOOL_ROTATE",
-    "NexusShmSnapshot", "read_shm_snapshot", "replay_verify",
+    "NexusShmSnapshot", "read_shm_snapshot", "replay_verify", "GymNexusEnv",
 ]

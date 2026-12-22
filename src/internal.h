@@ -96,6 +96,8 @@ struct NexusWorld {
     float    signal_current;  /* this tick */
     float    signal_sticky;   /* last WIRE_SIGNAL level */
     float    energy_used;
+    float    hazard_damage;     /* accumulated adjacent-hazard damage (v2.2) */
+    float    hazard_proximity;  /* 1 while a hazard voxel touches the agent */
     uint32_t fractured_count;
     uint32_t last_fracture_id;
     uint32_t fractures_this_tick;
@@ -138,6 +140,7 @@ void     nw_update_signals(NexusWorld *w); /* per-voxel sensor/wire network solv
 float nw_mat_density(uint32_t mat);
 float nw_mat_yield(uint32_t mat);      /* kg-force per m^2 at ratio 1.0 */
 float nw_mat_affordance(uint32_t mat); /* 0..15 */
+float nw_mat_restitution(uint32_t mat); /* 0..1 landing bounce coefficient */
 void  nw_mat_color(uint32_t mat, float rgb[3]);
 NwEntity *nw_entity_by_id(NexusWorld *w, uint32_t id);
 int32_t  nw_entity_index_by_id(const NexusWorld *w, uint32_t id);

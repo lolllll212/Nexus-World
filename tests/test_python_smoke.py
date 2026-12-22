@@ -144,6 +144,51 @@ def main():
         e = plan_energy([ne.make_action(tool_op=ne.TOOL_ROTATE)])
         check(e == 1.0, "ROTATE tool_op recognised by netron bridge")
 
+    # Gymnasium wrapper (only when gymnasium is installed)
+    try:
+        import gymnasium as gym  # noqa: F401
+        from nexus_env import GymNexusEnv
+        genv = GymNexusEnv(seed=5, render_mode="rgb_array")
+        o, info = genv.reset(seed=5)
+        check(genv.observation_space.contains(o), "gymnasium obs in observation_space")
+        o2, r, term, trunc, info2 = genv.step(np.zeros(11, dtype=np.float32))
+        check(o2["occ"].shape == (64,) and isinstance(r, float),
+              "gymnasium step returns 5-tuple")
+        img = genv.render()
+        check(img.shape == (64, 64, 3) and img.dtype == np.uint8,
+              "gymnasium rgb_array render")
+        genv.close()
+        # env_checker smoke (spaces/reset/step contract)
+        from gymnasium.utils.env_checker import check_env
+        genv2 = GymNexusEnv(seed=6)
+        try:
+            check_env(genv2, warn=True, skip_render_check=True)
+            check(True, "gymnasium check_env passes")
+        except AssertionError as e:
+            check(False, f"gymnasium check_env passes ({e})")
+        genv2.close()
+    except ImportError:
+        print("     (gymnasium not installed, skipping GymNexusEnv checks)")
+
+    # CLI audit (only when the C CLI was built)
+    cli = os.path.join(os.path.dirname(__file__), "..", "build", "nexus_cli")
+    if os.path.exists(cli):
+        import subprocess
+        with NexusWorld(seed=88, enable_wal=True) as w:
+            w.reset(88)
+            for _ in range(30):
+                w.step([0.4, 0, 0, 0, 0, 0, 0, 0, 0])
+            with tempfile.TemporaryDirectory() as td:
+                rp = os.path.join(td, "cli.replay")
+                w.export_replay(rp)
+                out = subprocess.run([cli, "audit", rp], capture_output=True, text=True)
+                check(out.returncode == 0 and "MATCH" in out.stdout,
+                      "nexus_cli audit MATCH exit 0")
+                out2 = subprocess.run([cli, "hash", "42", "50"],
+                                      capture_output=True, text=True)
+                check(out2.returncode == 0 and "hash=" in out2.stdout,
+                      "nexus_cli hash runs")
+
     # batch env: one C call, hashes match singles
     with NexusBatchEnv(4, seed=100) as env:
         env.reset()

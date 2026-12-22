@@ -447,6 +447,77 @@ int main(void)
         CHECK(sz > 1000 && sz < 200000, "greedy-meshed glb is compact (<200KB starter)");
     }
 
+    /* Hazard material (v2.2): adjacency drains the agent, telemetry flags it */
+    {
+        NexusWorld *wh = make_world(55);
+        NexusAction a;
+        float energy_before;
+        (void)nexus_world_reset(wh, 55, NW_OBS_FLAG_OCC_ONLY, obs);
+        memset(&a, 0, sizeof(a));
+        a.tool_op = NW_TOOL_SCULPT_VOXEL;
+        a.tool_param[0] = 1.0f; a.tool_param[3] = 8.0f; /* hazard beside agent */
+        (void)nexus_world_step(wh, &a, 1, NW_OBS_FLAG_OCC_ONLY, obs);
+        energy_before = obs->proprio[23]; /* hazard damage channel */
+        CHECK(obs->telemetry[3] == 1.0f, "hazard adjacency sets telemetry hazard = 1");
+        for (t = 0; t < 20; t++) {
+            memset(&a, 0, sizeof(a));
+            (void)nexus_world_step(wh, &a, 1, NW_OBS_FLAG_OCC_ONLY, obs);
+        }
+        printf("     hazard: damage %.2f -> %.2f\n", energy_before, obs->proprio[23]);
+        CHECK(obs->proprio[23] - energy_before >= 2.0f,
+              "hazard damage accumulates while standing next to hazard voxel");
+        nexus_world_destroy(wh);
+    }
+
+    /* Blast tool (v2.2): carves voxels in a sphere ahead of the agent */
+    {
+        NexusWorld *wb = make_world(56);
+        NexusAction a;
+        /* cell (0,1,3): local (8,9,11) in the occ cube around the agent */
+        int bit = 8 + 16 * 9 + 256 * 11;
+        (void)nexus_world_reset(wb, 56, NW_OBS_FLAG_OCC_ONLY, obs);
+        memset(&a, 0, sizeof(a));
+        a.tool_op = NW_TOOL_SCULPT_VOXEL;
+        a.tool_param[1] = 1.0f; a.tool_param[2] = 3.0f; a.tool_param[3] = 1.0f;
+        (void)nexus_world_step(wb, &a, 1, NW_OBS_FLAG_OCC_ONLY, obs);
+        CHECK((obs->occ_16x16x16[bit / 64] >> (bit % 64)) & 1ULL,
+              "blast target voxel present before blast");
+        memset(&a, 0, sizeof(a));
+        a.tool_op = NW_TOOL_BLAST; a.tool_param[3] = 2.0f;
+        (void)nexus_world_step(wb, &a, 1, NW_OBS_FLAG_OCC_ONLY, obs);
+        CHECK(!((obs->occ_16x16x16[bit / 64] >> (bit % 64)) & 1ULL),
+              "BLAST carves the voxel in its sphere");
+        CHECK(obs->telemetry[9] >= 4.0f, "blast charges tool energy (radius x2)");
+        nexus_world_destroy(wb);
+    }
+
+    /* Restitution (v2.2): a dropped metal block bounces, then settles (no jitter) */
+    {
+        NexusWorld *wm = make_world(57);
+        NexusAction a;
+        uint64_t occ_a[64];
+        int same = 1, k;
+        (void)nexus_world_reset(wm, 57, NW_OBS_FLAG_OCC_ONLY, obs);
+        memset(&a, 0, sizeof(a));
+        a.tool_op = NW_TOOL_SPAWN_BLOCK;
+        a.tool_param[1] = 5.0f; a.tool_param[3] = 3.0f; /* metal, dropped from ~5 m */
+        (void)nexus_world_step(wm, &a, 1, NW_OBS_FLAG_OCC_ONLY, obs);
+        for (t = 0; t < 300; t++) {
+            memset(&a, 0, sizeof(a));
+            (void)nexus_world_step(wm, &a, 1, NW_OBS_FLAG_OCC_ONLY, obs);
+        }
+        memcpy(occ_a, obs->occ_16x16x16, sizeof(occ_a));
+        for (t = 0; t < 30; t++) {
+            memset(&a, 0, sizeof(a));
+            (void)nexus_world_step(wm, &a, 1, NW_OBS_FLAG_OCC_ONLY, obs);
+        }
+        for (k = 0; k < 64; k++)
+            if (occ_a[k] != obs->occ_16x16x16[k]) same = 0;
+        CHECK(same, "dropped metal block settles after bouncing (occ stable)");
+        CHECK(obs->telemetry[1] < 1e6f, "post-bounce telemetry finite");
+        nexus_world_destroy(wm);
+    }
+
     /* Stress fracture: a tall wood tower must crush its base eventually.
      * Spawn 14 wood blocks stacked at one spot via repeated spawn+lifts. */
     {

@@ -208,6 +208,7 @@ void nw_fill_obs(NexusWorld *w, NexusObs *obs, uint32_t obs_flags,
         pr[18] = fwd[1];
     }
     pr[19] = sqrtf(a->vel[0]*a->vel[0] + a->vel[1]*a->vel[1] + a->vel[2]*a->vel[2]);
+    pr[23] = w->hazard_damage; /* v2.2: accumulated hazard damage (25 = fatal) */
     /* pr[20..22] last move input is not retained by the sim tick; reserved */
 
     te = obs->telemetry;
@@ -222,6 +223,7 @@ void nw_fill_obs(NexusWorld *w, NexusObs *obs, uint32_t obs_flags,
     te[1] = w->peak_stress_ratio;
     te[2] = w->enclosure_score;
     te[3] = 1.0f - w->enclosure_score;
+    if (w->hazard_proximity > te[3]) te[3] = w->hazard_proximity;
     te[4] = w->delta_energy;
     te[5] = w->min_com_margin;
     te[6] = (float)w->fractured_count;

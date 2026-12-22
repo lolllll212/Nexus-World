@@ -103,7 +103,8 @@ uint64_t h = nexus_world_state_hash(w);             // fork/replay audits
 ### Python layer (`python/`)
 - `nexus_env.py` — ctypes mirror of the ABI (sizes asserted), single +
   **batched zero-copy** envs (structured NumPy views onto C buffers, one
-  OpenMP-parallel C call per batch step), fork/hot-state/WAL/GLB/verify.
+  OpenMP-parallel C call per batch step), fork/hot-state/WAL/GLB/verify,
+  plus `GymNexusEnv` for Gymnasium/RL stacks when gymnasium is installed.
 - `world_model.py` — pixel-free latent world model on
   `(occ-summary, proprio, telemetry)`: a NumPy ridge predictor (zero deps)
   and a small PyTorch MLP (`train_torch_model`, a few MB on the RTX 3050),
@@ -137,6 +138,30 @@ uint64_t h = nexus_world_state_hash(w);             // fork/replay audits
   network. Shelter score = fraction of 14 escape rays blocked within 4 m
   — survival pressure with real geometry behind it.
 
+## v2.2 upgrades
+
+- **Hazard material** (`NW_MAT_HAZARD=8`): solid lava/toxic voxels that
+  damage the agent 0.25/tick while adjacent (exposed as `proprio[23]`,
+  fatal at 25 → `done_reason=2`), with hazard proximity folded into
+  `telemetry[3]`. Serialised in hot-state/WAL and hashed, so forks,
+  snapshots and replays all agree on damage.
+- **`NW_TOOL_BLAST` (8)**: carves a sphere of voxels (radius from
+  `tool_param[3]`, default 2 m, energy = 2×radius) and flings nearby
+  loose bodies with a deterministic impulse.
+- **Material restitution**: landing impacts above 1.5 m/s bounce with a
+  per-material coefficient (metal 0.25, stone 0.15, wood 0.05, wire/
+  sensor/hazard 0) — decaying geometrically so stacks still settle and
+  sleep (C-tested: dropped metal block bounces, occ goes stable).
+- **`tools/nexus_cli.c`**: scriptable `hash` / `glb` / `audit` / `version`
+  commands (audit exits 0 on MATCH, 2 on mismatch) — built by both
+  Makefile and CMake, covered by the Python smoke test.
+- **`GymNexusEnv`** (`nexus_env.py`): proper Gymnasium env — `Dict`
+  observation space (occ/proprio/telemetry), `Box(11)` actions with
+  tool_op/signal in slots 9/10, seeded reset, 5-tuple step, and an
+  `rgb_array` top-down occupancy render. Passes
+  `gymnasium.utils.env_checker.check_env`; see `examples/gym_random.py`.
+- Test gate: 64 → **71 C checks**, Python smoke extended (gym + CLI).
+
 ## v2.1 upgrades
 
 - **Per-voxel signal networks** (`sim/chunk_world.c`): sensors emit when an
@@ -158,7 +183,7 @@ uint64_t h = nexus_world_state_hash(w);             // fork/replay audits
 - **SHM from Python**: `world.publish_shm(name)` / `read_shm_snapshot(name)`
   round-trip the seqlock snapshot bus (tick/hash/occ/proprio/telemetry)
   for external viewers and trainers.
-- Test gate grew from 54 → **64 C checks**, all passing.
+- Test gate grew from 54 → 64 C checks, all passing (71 after v2.2).
 
 ## Performance (measured)
 
@@ -182,7 +207,7 @@ free for the PyTorch world model / policy.
 ## Tests
 
 ```sh
-make test                          # C: 64 checks (determinism kernel gate)
+make test                          # C: 71 checks (determinism kernel gate)
 ./build/bench_throughput           # budgets above, live
 python3 tests/test_python_smoke.py # ctypes/NumPy, batch, gate, GLB, WAL, MCP
 ```
@@ -216,6 +241,7 @@ include/nexus_world.h        flat C ABI v2 (single source of truth)
 include/nexus_shm.h          SHM snapshot bus contract
 src/{core,sim,perception,verify,export}/
 viewer/win32_gl_viewer.c     optional read-only GL viewer (Windows)
+tools/nexus_cli.c            hash/glb/audit CLI front-end
 python/{nexus_env,world_model,netron_bridge,mcp_adapter}.py
 tests/test_determinism.c  tests/bench_throughput.c  tests/test_python_smoke.py
 examples/quickstart.py

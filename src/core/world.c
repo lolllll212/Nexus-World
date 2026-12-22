@@ -76,6 +76,8 @@ void nw_posture_reset_telemetry(NexusWorld *w)
     w->signal_current = 0;
     w->signal_sticky = 0;
     w->energy_used = 0;
+    w->hazard_damage = 0;
+    w->hazard_proximity = 0;
     w->fractured_count = 0;
     w->last_fracture_id = 0;
     w->fractures_this_tick = 0;
@@ -279,6 +281,7 @@ NwStatus nexus_world_step(NexusWorld *w, const NexusAction *act, uint32_t frame_
     if (w->goal_done) done = 1;
     else if (w->goal.max_ticks && w->tick >= w->goal.max_ticks) done = 3;
     else if (w->entity_count && w->entities[0].pos[1] < -10.0f) done = 2;
+    else if (w->hazard_damage >= 25.0f) done = 2; /* sustained hazard contact */
     if (out_obs) nw_fill_obs(w, out_obs, effective_flags(obs_flags), reward_accum, done);
     return NW_OK;
 }
@@ -340,6 +343,8 @@ NwStatus nexus_world_fork(const NexusWorld *trunk, NexusWorld **out_fork)
     f->signal_current = src->signal_current;
     f->signal_sticky = src->signal_sticky;
     f->energy_used = src->energy_used;
+    f->hazard_damage = src->hazard_damage;
+    f->hazard_proximity = src->hazard_proximity;
     f->fractured_count = src->fractured_count;
     f->last_fracture_id = src->last_fracture_id;
     f->has_held = src->has_held;

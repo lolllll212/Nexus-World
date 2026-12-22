@@ -62,6 +62,9 @@ if(NEXUS_VIEWER)
   endif()
 endif()
 
+add_executable(nexus_cli tools/nexus_cli.c)
+target_link_libraries(nexus_cli PRIVATE nexus_world)
+
 if(NEXUS_BUILD_TESTS)
   enable_testing()
   add_executable(test_determinism tests/test_determinism.c)

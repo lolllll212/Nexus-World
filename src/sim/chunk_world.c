@@ -4,29 +4,34 @@
  */
 #include "../internal.h"
 
-static const float kDensity[NW_MAT_DOOR + 1] = {
-    0.0f, 45.0f, 12.0f, 70.0f, 8.0f, 10.0f, 25.0f, 15.0f
+static const float kDensity[NW_MAT_HAZARD + 1] = {
+    0.0f, 45.0f, 12.0f, 70.0f, 8.0f, 10.0f, 25.0f, 15.0f, 30.0f
 };
 /* kg-force per m^2 of supported footprint at stress ratio 1.0 */
-static const float kYield[NW_MAT_DOOR + 1] = {
-    1e30f, 400.0f, 120.0f, 800.0f, 10.0f, 40.0f, 150.0f, 30.0f
+static const float kYield[NW_MAT_HAZARD + 1] = {
+    1e30f, 400.0f, 120.0f, 800.0f, 10.0f, 40.0f, 150.0f, 30.0f, 5.0f
 };
-static const float kAfford[NW_MAT_DOOR + 1] = {
-    0.0f, 6.0f, 10.0f, 4.0f, 14.0f, 12.0f, 8.0f, 7.0f
+static const float kAfford[NW_MAT_HAZARD + 1] = {
+    0.0f, 6.0f, 10.0f, 4.0f, 14.0f, 12.0f, 8.0f, 7.0f, 15.0f
 };
-static const float kColor[NW_MAT_DOOR + 1][3] = {
+/* coefficient of restitution for landing impacts (v2.2) */
+static const float kRestitution[NW_MAT_HAZARD + 1] = {
+    0.0f, 0.15f, 0.05f, 0.25f, 0.0f, 0.0f, 0.1f, 0.1f, 0.0f
+};
+static const float kColor[NW_MAT_HAZARD + 1][3] = {
     {0, 0, 0}, {0.45f, 0.45f, 0.48f}, {0.72f, 0.5f, 0.25f},
     {0.55f, 0.6f, 0.7f}, {1.0f, 0.85f, 0.2f}, {0.2f, 0.9f, 0.9f},
-    {0.9f, 0.35f, 0.2f}, {0.4f, 0.8f, 0.3f}
+    {0.9f, 0.35f, 0.2f}, {0.4f, 0.8f, 0.3f}, {1.0f, 0.45f, 0.05f}
 };
 
-float nw_mat_density(uint32_t mat)   { return mat <= NW_MAT_DOOR ? kDensity[mat] : 20.0f; }
-float nw_mat_yield(uint32_t mat)     { return mat <= NW_MAT_DOOR ? kYield[mat] : 100.0f; }
-float nw_mat_affordance(uint32_t mat){ return mat <= NW_MAT_DOOR ? kAfford[mat] : 5.0f; }
+float nw_mat_density(uint32_t mat)   { return mat <= NW_MAT_HAZARD ? kDensity[mat] : 20.0f; }
+float nw_mat_yield(uint32_t mat)     { return mat <= NW_MAT_HAZARD ? kYield[mat] : 100.0f; }
+float nw_mat_affordance(uint32_t mat){ return mat <= NW_MAT_HAZARD ? kAfford[mat] : 5.0f; }
+float nw_mat_restitution(uint32_t mat){ return mat <= NW_MAT_HAZARD ? kRestitution[mat] : 0.0f; }
 void nw_mat_color(uint32_t mat, float rgb[3])
 {
     int k;
-    if (mat > NW_MAT_DOOR) mat = NW_MAT_WOOD;
+    if (mat > NW_MAT_HAZARD) mat = NW_MAT_WOOD;
     for (k = 0; k < 3; k++) rgb[k] = kColor[mat][k];
 }
 
@@ -90,7 +95,7 @@ int nw_voxel_set(NexusWorld *w, int32_t x, int32_t y, int32_t z, uint32_t mat)
     if (!c) return 0;
     lx = local16(x); ly = local16(y); lz = local16(z);
     idx = (size_t)(lx + 16 * lz + 256 * ly);
-    if (mat > NW_MAT_DOOR) mat = NW_MAT_WOOD;
+    if (mat > NW_MAT_HAZARD) mat = NW_MAT_WOOD;
     c->vox[idx] = (uint8_t)mat;
     c->dirty = 1;
     return 1;

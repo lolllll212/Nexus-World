@@ -82,7 +82,9 @@ typedef enum {
     NW_TOOL_WELD_MERGE  = 4, /* Fuse two blocks into one compound rigid body */
     NW_TOOL_WIRE_SIGNAL = 5, /* Inject signal into this chunk's wire network */
     NW_TOOL_REPAIR_STRESS = 6, /* Zero nearby stress timers, temporary yield boost */
-    NW_TOOL_ROTATE        = 7  /* Rotate held (else nearest) block 90° about Y */
+    NW_TOOL_ROTATE        = 7, /* Rotate held (else nearest) block 90° about Y */
+    NW_TOOL_BLAST         = 8  /* Carve a sphere of voxels + impulse nearby bodies.
+                                  tool_param[3] = radius in metres (default 2) */
 } NwToolOp;
 
 /* Voxel / block materials. Also used as per-pixel semantic IDs.
@@ -96,7 +98,8 @@ typedef enum {
     NW_MAT_WIRE    = 4,
     NW_MAT_SENSOR  = 5,
     NW_MAT_ACTUATOR= 6,
-    NW_MAT_DOOR    = 7   /* solid unless its chunk carries a signal */
+    NW_MAT_DOOR    = 7,  /* solid unless a neighbouring conductor is powered */
+    NW_MAT_HAZARD  = 8   /* solid; damages the agent while adjacent (v2.2) */
 } NwMaterial;
 
 /* GoalVM primitives (zero-recompile composable rewards). */
@@ -138,9 +141,9 @@ typedef struct NexusWorld NexusWorld;
  *                   [12] energy remaining  [13] agent support (CoM) margin
  *                   [14] signal level  [15] tick/3600  [16..17] fwd x,z
  *                   [18] pitch sin  [19] speed  [20..22] last move input
- *                   [23] max_ticks remaining fraction  [24..47] reserved 0
+ *                   [23] accumulated hazard damage (25 = fatal)  [24..47] reserved 0
  *   telemetry[16]   [0] slip impulse  [1] peak stress ratio  [2] enclosure
- *                   [3] hazard (=1-enclosure)  [4] delta kinetic energy
+ *                   [3] hazard (max(1-enclosure, hazard-adjacency))  [4] delta kinetic energy
  *                   [5] min CoM margin (world)  [6] fracture count
  *                   [7] signal level  [8] nearest over-stressed entity dist
  *                   (999 if none)  [9] energy used  [10] sleeping entities
