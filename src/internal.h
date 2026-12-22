@@ -41,7 +41,17 @@ typedef struct {
     uint32_t sleep_ticks;
     uint32_t supported;
     uint32_t grounded;
+    float    sub_frac;    /* submerged fraction, cached per tick (derived) */
 } NwEntity;
+
+/* XPBD rope joint (inequality distance constraint, v2.3): keeps the two
+ * bodies within rest_length of each other. Pointer-free (entity ids). */
+typedef struct {
+    uint32_t a_id;
+    uint32_t b_id;
+    float    rest;
+    uint32_t pad;
+} NwJoint;
 
 /* Reference-counted copy-on-write voxel chunk page (16^3). */
 typedef struct NwChunk {
@@ -53,7 +63,8 @@ typedef struct NwChunk {
     uint8_t  sig;                        /* sticky injector level of this chunk */
     uint8_t  dirty;                      /* modified since last sync */
     int32_t  refcount;                   /* worlds sharing this page */
-    uint32_t pad;
+    uint32_t water_count;                /* maintained by voxel_set (v2.3 perf) */
+    uint32_t conductor_count;            /* wire+sensor+actuator cells */
 } NwChunk;
 
 struct NexusWorld {
@@ -84,6 +95,10 @@ struct NexusWorld {
     NexusAction *replay;
     size_t       replay_len;
     size_t       replay_cap;
+
+    NwJoint *joints;
+    uint32_t joint_count;
+    uint32_t joint_cap;
 
     /* cached telemetry (refreshed every tick) */
     float    peak_stress_ratio;
@@ -136,6 +151,8 @@ int      nw_chunk_solid_at(const NexusWorld *w, const NwChunk *c, int lx, int ly
 int      nw_signal_at(const NexusWorld *w, int32_t x, int32_t y, int32_t z);
 int      nw_door_powered(const NexusWorld *w, int32_t x, int32_t y, int32_t z);
 void     nw_update_signals(NexusWorld *w); /* per-voxel sensor/wire network solve */
+void     nw_update_water(NexusWorld *w);   /* cellular fluid flow (v2.3) */
+void     nw_prune_joints(NexusWorld *w);   /* drop ropes referencing dead entities */
 
 float nw_mat_density(uint32_t mat);
 float nw_mat_yield(uint32_t mat);      /* kg-force per m^2 at ratio 1.0 */

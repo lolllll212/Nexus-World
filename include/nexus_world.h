@@ -83,8 +83,11 @@ typedef enum {
     NW_TOOL_WIRE_SIGNAL = 5, /* Inject signal into this chunk's wire network */
     NW_TOOL_REPAIR_STRESS = 6, /* Zero nearby stress timers, temporary yield boost */
     NW_TOOL_ROTATE        = 7, /* Rotate held (else nearest) block 90° about Y */
-    NW_TOOL_BLAST         = 8  /* Carve a sphere of voxels + impulse nearby bodies.
+    NW_TOOL_BLAST         = 8, /* Carve a sphere of voxels + impulse nearby bodies.
                                   tool_param[3] = radius in metres (default 2) */
+    NW_TOOL_ROPE          = 9  /* Toggle an XPBD rope: nearest block to the agent
+                                  (tool_param[0] > 0.5: to its nearest neighbour
+                                  block instead of to the agent) (v2.3) */
 } NwToolOp;
 
 /* Voxel / block materials. Also used as per-pixel semantic IDs.
@@ -99,7 +102,8 @@ typedef enum {
     NW_MAT_SENSOR  = 5,
     NW_MAT_ACTUATOR= 6,
     NW_MAT_DOOR    = 7,  /* solid unless a neighbouring conductor is powered */
-    NW_MAT_HAZARD  = 8   /* solid; damages the agent while adjacent (v2.2) */
+    NW_MAT_HAZARD  = 8,  /* solid; damages the agent while adjacent (v2.2) */
+    NW_MAT_WATER   = 9   /* flowing fluid: not solid, buoyancy (v2.3) */
 } NwMaterial;
 
 /* GoalVM primitives (zero-recompile composable rewards). */

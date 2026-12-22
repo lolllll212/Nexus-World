@@ -65,6 +65,30 @@ static void run_script(NexusWorld *w, uint32_t t0, uint32_t t1, NexusObs *o)
     }
 }
 
+/* Rope trial helper: spawn a metal block ahead, optionally rope it to the
+ * agent, then walk backwards 90 ticks. Returns the agent's final z via obs. */
+static void rope_trial(int do_rope, NexusObs *obs)
+{
+    NexusWorld *w = make_world(61);
+    NexusAction a;
+    int t;
+    (void)nexus_world_reset(w, 61, NW_OBS_FLAG_OCC_ONLY, obs);
+    memset(&a, 0, sizeof(a));
+    a.tool_op = NW_TOOL_SPAWN_BLOCK; a.tool_param[3] = 3.0f;
+    (void)nexus_world_step(w, &a, 1, NW_OBS_FLAG_OCC_ONLY, obs);
+    if (do_rope) {
+        memset(&a, 0, sizeof(a));
+        a.tool_op = NW_TOOL_ROPE;
+        (void)nexus_world_step(w, &a, 1, NW_OBS_FLAG_OCC_ONLY, obs);
+    }
+    for (t = 0; t < 90; t++) {
+        memset(&a, 0, sizeof(a));
+        a.move[0] = -1.0f;
+        (void)nexus_world_step(w, &a, 1, NW_OBS_FLAG_OCC_ONLY, obs);
+    }
+    nexus_world_destroy(w);
+}
+
 int main(void)
 {
     NexusObs *obs = obs_new();
@@ -516,6 +540,66 @@ int main(void)
         CHECK(same, "dropped metal block settles after bouncing (occ stable)");
         CHECK(obs->telemetry[1] < 1e6f, "post-bounce telemetry finite");
         nexus_world_destroy(wm);
+    }
+
+    /* Rope joint (v2.3): grappled block is dragged along; unroped stays behind */
+    {
+        float az;
+        int basez, lz, lz0, any_rope = 0, any_ctrl = 0, d;
+        rope_trial(1, obs);
+        az = obs->proprio[4];
+        basez = (int)floorf(az) - 8;
+        lz0 = (int)floorf(az + 1.0f) - basez;
+        for (d = -1; d <= 1; d++) {
+            int bit = 8 + 16 * 8 + 256 * (lz0 + d);
+            if (lz0 + d >= 0 && lz0 + d < 16 &&
+                ((obs->occ_16x16x16[bit / 64] >> (bit % 64)) & 1ULL))
+                any_rope = 1;
+        }
+        printf("     rope: agent z=%.2f block-zone lz=%d\n", az, lz0);
+        CHECK(any_rope, "roped block is dragged to within rope length of the agent");
+        rope_trial(0, obs);
+        az = obs->proprio[4];
+        basez = (int)floorf(az) - 8;
+        lz = (int)floorf(az + 1.0f) - basez;
+        for (d = -1; d <= 1; d++) {
+            int bit = 8 + 16 * 8 + 256 * (lz + d);
+            if (lz + d >= 0 && lz + d < 16 &&
+                ((obs->occ_16x16x16[bit / 64] >> (bit % 64)) & 1ULL))
+                any_ctrl = 1;
+        }
+        CHECK(!any_ctrl, "control: unroped block is left behind (not dragged)");
+    }
+
+    /* Water (v2.3): a sculpted cell falls into a walled basin and pools */
+    {
+        NexusWorld *ww = make_world(62);
+        NexusAction a;
+        static const float walls[4][3] = {{1,0,3},{-1,0,3},{0,0,2},{0,0,4}};
+        int bit_top = 8 + 16 * 11 + 256 * 11;   /* cell (0,3,3) */
+        int bit_pool = 8 + 16 * 8 + 256 * 11;   /* cell (0,0,3) */
+        int k;
+        (void)nexus_world_reset(ww, 62, NW_OBS_FLAG_OCC_ONLY, obs);
+        for (k = 0; k < 4; k++) {
+            memset(&a, 0, sizeof(a));
+            a.tool_op = NW_TOOL_SCULPT_VOXEL;
+            a.tool_param[0] = walls[k][0]; a.tool_param[1] = walls[k][1];
+            a.tool_param[2] = walls[k][2]; a.tool_param[3] = 1.0f; /* stone walls */
+            (void)nexus_world_step(ww, &a, 1, NW_OBS_FLAG_OCC_ONLY, obs);
+        }
+        memset(&a, 0, sizeof(a));
+        a.tool_op = NW_TOOL_SCULPT_VOXEL;
+        a.tool_param[1] = 3.0f; a.tool_param[2] = 3.0f; a.tool_param[3] = 9.0f; /* water */
+        (void)nexus_world_step(ww, &a, 1, NW_OBS_FLAG_OCC_ONLY, obs);
+        for (t = 0; t < 12; t++) {
+            memset(&a, 0, sizeof(a));
+            (void)nexus_world_step(ww, &a, 1, NW_OBS_FLAG_OCC_ONLY, obs);
+        }
+        CHECK(!((obs->occ_16x16x16[bit_top / 64] >> (bit_top % 64)) & 1ULL),
+              "sculpted water falls out of its spawn cell");
+        CHECK(((obs->occ_16x16x16[bit_pool / 64] >> (bit_pool % 64)) & 1ULL),
+              "water pools in the basin cell");
+        nexus_world_destroy(ww);
     }
 
     /* Stress fracture: a tall wood tower must crush its base eventually.

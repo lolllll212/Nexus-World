@@ -36,8 +36,10 @@ static NexusWorld *world_alloc(const NexusWorldConfig *cfg)
     w->entities = (NwEntity *)calloc(w->cfg.max_entities, sizeof(NwEntity));
     w->chunks   = (NwChunk **)calloc(w->cfg.max_chunks, sizeof(NwChunk *));
     w->slots    = (NwChunk **)calloc(slot_cap, sizeof(NwChunk *));
-    if (!w->entities || !w->chunks || !w->slots) {
-        free(w->entities); free(w->chunks); free(w->slots); free(w);
+    w->joint_cap = 64;
+    w->joints    = (NwJoint *)calloc(w->joint_cap, sizeof(NwJoint));
+    if (!w->entities || !w->chunks || !w->slots || !w->joints) {
+        free(w->entities); free(w->chunks); free(w->slots); free(w->joints); free(w);
         return NULL;
     }
     nw_rng_seed(w, w->cfg.seed ? w->cfg.seed : 1u);
@@ -51,6 +53,7 @@ void nexus_world_destroy(NexusWorld *w)
     free(w->entities);
     free(w->chunks);
     free(w->slots);
+    free(w->joints);
     free(w->replay);
     free(w);
 }
@@ -82,6 +85,7 @@ void nw_posture_reset_telemetry(NexusWorld *w)
     w->last_fracture_id = 0;
     w->fractures_this_tick = 0;
     w->held_id = 0; w->has_held = 0;
+    w->joint_count = 0;
     w->nearest_defect_entity = -1;
     w->nearest_defect_dist = 999.0f;
     w->replay_len = 0;
@@ -349,6 +353,9 @@ NwStatus nexus_world_fork(const NexusWorld *trunk, NexusWorld **out_fork)
     f->last_fracture_id = src->last_fracture_id;
     f->has_held = src->has_held;
     f->held_id = src->held_id;
+    f->joint_count = src->joint_count <= f->joint_cap ? src->joint_count : f->joint_cap;
+    if (f->joint_count && src->joints)
+        memcpy(f->joints, src->joints, f->joint_count * sizeof(NwJoint));
     f->nearest_defect_entity = src->nearest_defect_entity;
     f->nearest_defect_dist = src->nearest_defect_dist;
     memcpy(f->last_error, src->last_error, sizeof(f->last_error));

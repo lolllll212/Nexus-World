@@ -4,34 +4,35 @@
  */
 #include "../internal.h"
 
-static const float kDensity[NW_MAT_HAZARD + 1] = {
-    0.0f, 45.0f, 12.0f, 70.0f, 8.0f, 10.0f, 25.0f, 15.0f, 30.0f
+static const float kDensity[NW_MAT_WATER + 1] = {
+    0.0f, 45.0f, 12.0f, 70.0f, 8.0f, 10.0f, 25.0f, 15.0f, 30.0f, 0.0f
 };
 /* kg-force per m^2 of supported footprint at stress ratio 1.0 */
-static const float kYield[NW_MAT_HAZARD + 1] = {
-    1e30f, 400.0f, 120.0f, 800.0f, 10.0f, 40.0f, 150.0f, 30.0f, 5.0f
+static const float kYield[NW_MAT_WATER + 1] = {
+    1e30f, 400.0f, 120.0f, 800.0f, 10.0f, 40.0f, 150.0f, 30.0f, 5.0f, 0.0f
 };
-static const float kAfford[NW_MAT_HAZARD + 1] = {
-    0.0f, 6.0f, 10.0f, 4.0f, 14.0f, 12.0f, 8.0f, 7.0f, 15.0f
+static const float kAfford[NW_MAT_WATER + 1] = {
+    0.0f, 6.0f, 10.0f, 4.0f, 14.0f, 12.0f, 8.0f, 7.0f, 15.0f, 13.0f
 };
 /* coefficient of restitution for landing impacts (v2.2) */
-static const float kRestitution[NW_MAT_HAZARD + 1] = {
-    0.0f, 0.15f, 0.05f, 0.25f, 0.0f, 0.0f, 0.1f, 0.1f, 0.0f
+static const float kRestitution[NW_MAT_WATER + 1] = {
+    0.0f, 0.15f, 0.05f, 0.25f, 0.0f, 0.0f, 0.1f, 0.1f, 0.0f, 0.0f
 };
-static const float kColor[NW_MAT_HAZARD + 1][3] = {
+static const float kColor[NW_MAT_WATER + 1][3] = {
     {0, 0, 0}, {0.45f, 0.45f, 0.48f}, {0.72f, 0.5f, 0.25f},
     {0.55f, 0.6f, 0.7f}, {1.0f, 0.85f, 0.2f}, {0.2f, 0.9f, 0.9f},
-    {0.9f, 0.35f, 0.2f}, {0.4f, 0.8f, 0.3f}, {1.0f, 0.45f, 0.05f}
+    {0.9f, 0.35f, 0.2f}, {0.4f, 0.8f, 0.3f}, {1.0f, 0.45f, 0.05f},
+    {0.2f, 0.4f, 1.0f}
 };
 
-float nw_mat_density(uint32_t mat)   { return mat <= NW_MAT_HAZARD ? kDensity[mat] : 20.0f; }
-float nw_mat_yield(uint32_t mat)     { return mat <= NW_MAT_HAZARD ? kYield[mat] : 100.0f; }
-float nw_mat_affordance(uint32_t mat){ return mat <= NW_MAT_HAZARD ? kAfford[mat] : 5.0f; }
-float nw_mat_restitution(uint32_t mat){ return mat <= NW_MAT_HAZARD ? kRestitution[mat] : 0.0f; }
+float nw_mat_density(uint32_t mat)   { return mat <= NW_MAT_WATER ? kDensity[mat] : 20.0f; }
+float nw_mat_yield(uint32_t mat)     { return mat <= NW_MAT_WATER ? kYield[mat] : 100.0f; }
+float nw_mat_affordance(uint32_t mat){ return mat <= NW_MAT_WATER ? kAfford[mat] : 5.0f; }
+float nw_mat_restitution(uint32_t mat){ return mat <= NW_MAT_WATER ? kRestitution[mat] : 0.0f; }
 void nw_mat_color(uint32_t mat, float rgb[3])
 {
     int k;
-    if (mat > NW_MAT_HAZARD) mat = NW_MAT_WOOD;
+    if (mat > NW_MAT_WATER) mat = NW_MAT_WOOD;
     for (k = 0; k < 3; k++) rgb[k] = kColor[mat][k];
 }
 
@@ -95,7 +96,18 @@ int nw_voxel_set(NexusWorld *w, int32_t x, int32_t y, int32_t z, uint32_t mat)
     if (!c) return 0;
     lx = local16(x); ly = local16(y); lz = local16(z);
     idx = (size_t)(lx + 16 * lz + 256 * ly);
-    if (mat > NW_MAT_HAZARD) mat = NW_MAT_WOOD;
+    if (mat > NW_MAT_WATER) mat = NW_MAT_WOOD;
+    {
+        uint8_t oldm = c->vox[idx];
+        if (oldm == NW_MAT_WATER && mat != NW_MAT_WATER && c->water_count) c->water_count--;
+        if (mat == NW_MAT_WATER && oldm != NW_MAT_WATER) c->water_count++;
+        if ((oldm == NW_MAT_WIRE || oldm == NW_MAT_SENSOR || oldm == NW_MAT_ACTUATOR) &&
+            !(mat == NW_MAT_WIRE || mat == NW_MAT_SENSOR || mat == NW_MAT_ACTUATOR) &&
+            c->conductor_count) c->conductor_count--;
+        if ((mat == NW_MAT_WIRE || mat == NW_MAT_SENSOR || mat == NW_MAT_ACTUATOR) &&
+            !(oldm == NW_MAT_WIRE || oldm == NW_MAT_SENSOR || oldm == NW_MAT_ACTUATOR))
+            c->conductor_count++;
+    }
     c->vox[idx] = (uint8_t)mat;
     c->dirty = 1;
     return 1;
@@ -105,6 +117,7 @@ int nw_mat_solid_for_chunk(const NexusWorld *w, const NwChunk *c, int mat)
 {
     float sig;
     if (mat == NW_MAT_EMPTY) return 0;
+    if (mat == NW_MAT_WATER) return 0; /* fluid: flows, buoyifies, never blocks */
     if (mat == NW_MAT_DOOR) {
         sig = w->signal_current;
         if (c && (float)c->sig > sig) sig = (float)c->sig;
@@ -175,17 +188,11 @@ void nw_update_signals(NexusWorld *w)
         NwChunk *c = w->chunks[ci];
         /* CoW forks share pages: the signal field is per-world derived
          * state, so never write it into a shared page -- clone first if
-         * this chunk is shared and we are about to stamp it. Stamping is
-         * skipped entirely for chunks with no signal materials (the vast
-         * majority), decided by a quick pre-scan below per chunk. */
-        int any = 0, lx, ly, lz;
-        int32_t wx0 = c->c[0] * 16, wy0 = c->c[1] * 16, wz0 = c->c[2] * 16;
-        (void)wx0; (void)wy0; (void)wz0;
-        for (i = 0; i < NW_CHUNK_VOXELS; i++) {
-            uint8_t m = c->vox[i];
-            if (m == NW_MAT_WIRE || m == NW_MAT_SENSOR || m == NW_MAT_ACTUATOR) { any = 1; break; }
-        }
-        if (!any) continue; /* no conductors: field ignored via nw_door_powered */
+         * this chunk is shared and we are about to stamp it. Chunks with
+         * no conductors (the vast majority) are skipped via the maintained
+         * conductor_count -- no per-tick page scan. */
+        int lx, ly, lz;
+        if (!c->conductor_count) continue; /* field ignored via nw_door_powered */
         if (c->refcount > 1) c = nw_chunk_cow(w, c);
         if (!c) continue;
         memset(c->sigvox, 0, sizeof(c->sigvox));
@@ -333,4 +340,129 @@ void nw_remove_entity_at(NexusWorld *w, uint32_t idx)
     if (idx + 1 < w->entity_count)
         w->entities[idx] = w->entities[w->entity_count - 1];
     w->entity_count--;
+}
+
+/* ------------------------------------------------------------ joints */
+void nw_prune_joints(NexusWorld *w)
+{
+    uint32_t i = 0;
+    while (i < w->joint_count) {
+        if (nw_entity_index_by_id(w, w->joints[i].a_id) < 0 ||
+            nw_entity_index_by_id(w, w->joints[i].b_id) < 0) {
+            w->joints[i] = w->joints[w->joint_count - 1];
+            w->joint_count--;
+        } else {
+            i++;
+        }
+    }
+}
+
+/* -------------------------------------------------------------- water */
+/*
+ * Cellular fluid over voxel water cells, one step per tick, processed
+ * bottom-up in a fixed lexicographic order (deterministic; the sideways
+ * direction rotates with the tick so pools spread evenly). Water only
+ * flows into cells of already-allocated chunks, so it cannot grow the
+ * world unboundedly. Movement priority: straight down, down-diagonals,
+ * then sideways across a supported floor.
+ */
+typedef struct { int32_t x, y, z; } WaterCell;
+static int water_cmp(const void *a, const void *b)
+{
+    const WaterCell *va = (const WaterCell *)a;
+    const WaterCell *vb = (const WaterCell *)b;
+    if (va->y != vb->y) return va->y < vb->y ? -1 : 1;
+    if (va->x != vb->x) return va->x < vb->x ? -1 : 1;
+    if (va->z != vb->z) return va->z < vb->z ? -1 : 1;
+    return 0;
+}
+
+static int chunk_exists_at(const NexusWorld *w, int32_t x, int32_t y, int32_t z)
+{
+    return nw_chunk_find(w, floordiv16(x), floordiv16(y), floordiv16(z)) != NULL;
+}
+
+static void water_move(NexusWorld *w, int32_t x, int32_t y, int32_t z,
+                       int32_t tx, int32_t ty, int32_t tz)
+{
+    (void)nw_voxel_set(w, tx, ty, tz, NW_MAT_WATER);
+    (void)nw_voxel_set(w, x, y, z, NW_MAT_EMPTY);
+}
+
+void nw_update_water(NexusWorld *w)
+{
+    WaterCell *cells = NULL;
+    size_t n = 0, cap = 0, i;
+    uint32_t ci;
+    static const int32_t diag[4][3] = {{1,-1,0},{-1,-1,0},{0,-1,1},{0,-1,-1}};
+    static const int32_t side[4][3] = {{1,0,0},{-1,0,0},{0,0,1},{0,0,-1}};
+    if (!w) return;
+    for (ci = 0; ci < w->chunk_count; ci++) {
+        const NwChunk *c = w->chunks[ci];
+        int lx, ly, lz;
+        if (!c->water_count) continue; /* maintained count: no page scan */
+        for (ly = 0; ly < 16; ly++)
+        for (lz = 0; lz < 16; lz++)
+        for (lx = 0; lx < 16; lx++) {
+            if (c->vox[lx + 16 * lz + 256 * ly] != NW_MAT_WATER) continue;
+            if (n >= cap) {
+                size_t ncap = cap ? cap * 2 : 256;
+                WaterCell *np = (WaterCell *)realloc(cells, ncap * sizeof(WaterCell));
+                if (!np) { free(cells); return; }
+                cells = np; cap = ncap;
+            }
+            cells[n].x = c->c[0] * 16 + lx;
+            cells[n].y = c->c[1] * 16 + ly;
+            cells[n].z = c->c[2] * 16 + lz;
+            n++;
+        }
+    }
+    if (!n) { free(cells); return; }
+    qsort(cells, n, sizeof(WaterCell), water_cmp);
+    for (i = 0; i < n; i++) {
+        int32_t x = cells[i].x, y = cells[i].y, z = cells[i].z;
+        int rot, moved = 0;
+        if (nw_voxel_get(w, x, y, z) != NW_MAT_WATER) continue; /* already moved */
+        /* down */
+        if (chunk_exists_at(w, x, y - 1, z) && nw_voxel_get(w, x, y - 1, z) == NW_MAT_EMPTY &&
+            !nw_voxel_solid(w, x, y - 1, z)) {
+            water_move(w, x, y, z, x, y - 1, z);
+            moved = 1;
+        }
+        /* down-diagonals (rotated by tick for even spreading) */
+        rot = (int)((w->tick + (uint64_t)(x * 31 + z * 17)) & 3);
+        {
+            int k;
+            for (k = 0; k < 4 && !moved; k++) {
+                int32_t dx = diag[(rot + k) & 3][0];
+                int32_t dz = diag[(rot + k) & 3][2];
+                int32_t tx = x + dx, tz = z + dz;
+                if (nw_voxel_get(w, tx, y - 1, tz) == NW_MAT_EMPTY &&
+                    chunk_exists_at(w, tx, y - 1, tz) &&
+                    (nw_voxel_get(w, tx, y, tz) == NW_MAT_EMPTY ||
+                     nw_voxel_get(w, tx, y, tz) == NW_MAT_WATER)) {
+                    water_move(w, x, y, z, tx, y - 1, tz);
+                    moved = 1;
+                }
+            }
+        }
+        /* sideways across a supported floor */
+        {
+            int k;
+            for (k = 0; k < 4 && !moved; k++) {
+                int32_t dx = side[(rot + k) & 3][0];
+                int32_t dz = side[(rot + k) & 3][2];
+                int32_t tx = x + dx, tz = z + dz;
+                int below = nw_voxel_get(w, tx, y - 1, tz);
+                if (nw_voxel_get(w, tx, y, tz) == NW_MAT_EMPTY &&
+                    chunk_exists_at(w, tx, y, tz) &&
+                    (below == NW_MAT_WATER || (below != NW_MAT_EMPTY && below != NW_MAT_WATER))) {
+                    water_move(w, x, y, z, tx, y, tz);
+                    moved = 1;
+                }
+            }
+        }
+        (void)moved;
+    }
+    free(cells);
 }

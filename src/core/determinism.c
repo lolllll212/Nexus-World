@@ -122,6 +122,12 @@ uint64_t nw_hash_world(const NexusWorld *w)
         fnv_f32(&f, e->mass); fnv_f32(&f, e->stress_ratio);
         fnv_u32(&f, e->stress_ticks);
     }
+    fnv_u32(&f, w->joint_count);
+    for (i = 0; i < w->joint_count; i++) {
+        fnv_u32(&f, w->joints[i].a_id);
+        fnv_u32(&f, w->joints[i].b_id);
+        fnv_f32(&f, w->joints[i].rest);
+    }
     fnv_u32(&f, w->chunk_count);
     if (w->chunk_count) {
         sorted = (NwChunk **)malloc(w->chunk_count * sizeof(NwChunk *));
@@ -242,6 +248,13 @@ size_t nw_serialize_hot(const NexusWorld *w, void *dst, size_t cap)
         wr_u8(&wr, c->sig); wr_u8(&wr, c->dirty);
         wr_bytes(&wr, c->vox, NW_CHUNK_VOXELS);
     }
+    /* rope joints (v2.3) */
+    wr_u32(&wr, w->joint_count);
+    for (i = 0; i < w->joint_count; i++) {
+        wr_u32(&wr, w->joints[i].a_id);
+        wr_u32(&wr, w->joints[i].b_id);
+        wr_f32(&wr, w->joints[i].rest);
+    }
     if (wr.err) return 0;
     return wr.len;
 }
@@ -303,8 +316,32 @@ NwStatus nw_deserialize_hot(NexusWorld *w, const void *src, size_t len)
         if (!c) { nw_set_error(w, "out of memory loading chunks"); return NW_ERR_OUT_OF_MEMORY; }
         c->sig = rd_u8(&rd); c->dirty = rd_u8(&rd);
         rd_bytes(&rd, c->vox, NW_CHUNK_VOXELS);
+        {
+            uint32_t vi;
+            c->water_count = 0; c->conductor_count = 0;
+            for (vi = 0; vi < NW_CHUNK_VOXELS; vi++) {
+                uint8_t m = c->vox[vi];
+                if (m == NW_MAT_WATER) c->water_count++;
+                else if (m == NW_MAT_WIRE || m == NW_MAT_SENSOR || m == NW_MAT_ACTUATOR)
+                    c->conductor_count++;
+            }
+        }
         if (rd.err) { nw_chunk_release(c); nw_set_error(w, "truncated hot-state chunk"); return NW_ERR_INVALID_ARG; }
         w->chunks[w->chunk_count++] = c;
+    }
+    /* rope joints (v2.3) */
+    {
+        uint32_t nj = rd_u32(&rd);
+        if (rd.err || nj > w->joint_cap) { nw_set_error(w, "bad joint count in hot-state"); return NW_ERR_INVALID_ARG; }
+        w->joint_count = nj;
+        for (i = 0; i < nj; i++) {
+            w->joints[i].a_id = rd_u32(&rd);
+            w->joints[i].b_id = rd_u32(&rd);
+            w->joints[i].rest = rd_f32(&rd);
+            w->joints[i].pad = 0;
+        }
+        if (rd.err) { nw_set_error(w, "truncated hot-state joints"); return NW_ERR_INVALID_ARG; }
+        nw_prune_joints(w);
     }
     nw_rebuild_slots(w);
     nw_goal_reset_baseline(w);

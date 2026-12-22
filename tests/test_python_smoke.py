@@ -144,6 +144,35 @@ def main():
         e = plan_energy([ne.make_action(tool_op=ne.TOOL_ROTATE)])
         check(e == 1.0, "ROTATE tool_op recognised by netron bridge")
 
+    # Rope joint + water flow (v2.3)
+    import math as _math
+    with NexusWorld(seed=61) as w:
+        w.reset(61)
+        w.step(tool_op=ne.TOOL_SPAWN_BLOCK,
+               vec=[0, 0, 0, 0, 0, 0, 0, 0, ne.MAT_METAL])
+        w.step(tool_op=ne.TOOL_ROPE)
+        o = None
+        for _ in range(90):
+            o = w.step([-1.0, 0, 0, 0, 0, 0, 0, 0, 0])
+        cube = occ_to_cube(o["occ"])
+        az = float(o["proprio"][4])
+        lz = int(_math.floor(az + 1.0)) - (int(_math.floor(az)) - 8)
+        near = any(cube[8, 8, min(15, max(0, lz + d))] for d in (-1, 0, 1))
+        check(near, "python rope drags block along behind walking agent")
+    with NexusWorld(seed=62) as w:
+        w.reset(62)
+        for off in [(1, 0, 3), (-1, 0, 3), (0, 0, 2), (0, 0, 4)]:
+            w.step(tool_op=ne.TOOL_SCULPT_VOXEL,
+                   vec=[0, 0, 0, 0, 0, off[0], off[1], off[2], ne.MAT_STONE])
+        w.step(tool_op=ne.TOOL_SCULPT_VOXEL,
+               vec=[0, 0, 0, 0, 0, 0, 3, 3, ne.MAT_WATER])
+        o = None
+        for _ in range(12):
+            o = w.step([0, 0, 0, 0, 0, 0, 0, 0, 0])
+        cube = occ_to_cube(o["occ"])
+        check(not cube[8, 11, 11] and cube[8, 8, 11],
+              "python water falls into basin and pools")
+
     # Gymnasium wrapper (only when gymnasium is installed)
     try:
         import gymnasium as gym  # noqa: F401

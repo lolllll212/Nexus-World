@@ -138,6 +138,21 @@ uint64_t h = nexus_world_state_hash(w);             // fork/replay audits
   network. Shelter score = fraction of 14 escape rays blocked within 4 m
   — survival pressure with real geometry behind it.
 
+## v2.3 upgrades
+
+- **XPBD rope joints** (`NW_TOOL_ROPE`): toggle a taut-only distance
+  constraint between the nearest loose block and the agent (grapple) or
+  its nearest neighbour block (`tool_param[0] > 0.5`). Ropes are hashed +
+  serialised in hot-state/WAL, copied by forks, and pruned when a body
+  fractures. C/Python-tested: a grappled metal block is dragged along
+  behind a walking agent while an unroped control block stays behind.
+- **Flowing water** (`NW_MAT_WATER`): cellular fluid (down → down-diagonal
+  → sideways-across-floor, deterministic tick-rotated spreading) confined
+  to allocated chunks, plus buoyancy/drag on submerged bodies and
+  swim-up thrust for the agent. Water occupies cells in the occ cube but
+  is non-solid for physics/raycast and doesn't grow the world.
+- Test gate: 71 → **75 C checks**, Python smoke extended (rope + water).
+
 ## v2.2 upgrades
 
 - **Hazard material** (`NW_MAT_HAZARD=8`): solid lava/toxic voxels that
@@ -207,7 +222,7 @@ free for the PyTorch world model / policy.
 ## Tests
 
 ```sh
-make test                          # C: 71 checks (determinism kernel gate)
+make test                          # C: 75 checks (determinism kernel gate)
 ./build/bench_throughput           # budgets above, live
 python3 tests/test_python_smoke.py # ctypes/NumPy, batch, gate, GLB, WAL, MCP
 ```
@@ -231,8 +246,10 @@ All five milestones from the design are implemented:
 Honest limitations to know about: dynamics are axis-aligned boxes (no
 free rotation integration — compound bodies use union AABBs, and the
 ROTATE tool is a discrete quarter-turn); stress is a game-scale load
-model, not FEM; determinism hashes are guaranteed per-platform (same
-compiler/flags), which is exactly what fork/replay audits need.
+model, not FEM; raycasts pass through water (no refraction/surface
+hits); water flows only within already-allocated chunks; determinism
+hashes are guaranteed per-platform (same compiler/flags), which is
+exactly what fork/replay audits need.
 
 ## Repo layout
 
