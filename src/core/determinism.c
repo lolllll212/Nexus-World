@@ -112,6 +112,8 @@ uint64_t nw_hash_world(const NexusWorld *w)
     fnv_f32(&f, w->hazard_damage);
     fnv_f32(&f, w->wind[0]); fnv_f32(&f, w->wind[1]); fnv_f32(&f, w->wind[2]);
     fnv_f32(&f, w->time_frac);
+    fnv_f32(&f, w->gravity); /* v3.1 */
+    fnv_u32(&f, w->cfg.substeps); /* v3.1 */
     fnv_u32(&f, w->weather); fnv_f32(&f, w->weather_intensity);
     fnv_u32(&f, w->lightning);
     { uint32_t mi; for (mi = 0; mi <= NW_MAT_SNOW; mi++) fnv_u32(&f, w->inventory[mi]); }
@@ -135,7 +137,15 @@ uint64_t nw_hash_world(const NexusWorld *w)
     }
     fnv_u32(&f, w->chunk_count);
     if (w->chunk_count) {
-        sorted = (NwChunk **)malloc(w->chunk_count * sizeof(NwChunk *));
+        int heap_sorted = 0;
+        /* v3.1 perf: reuse the per-world scratch instead of malloc/free
+         * on every hash (fill_obs hashes every step). */
+        sorted = (NwChunk **)nw_scratch((NexusWorld *)w,
+                                        w->chunk_count * sizeof(NwChunk *));
+        if (!sorted) {
+            sorted = (NwChunk **)malloc(w->chunk_count * sizeof(NwChunk *));
+            heap_sorted = 1;
+        }
         if (sorted) {
             memcpy(sorted, w->chunks, w->chunk_count * sizeof(NwChunk *));
             qsort(sorted, w->chunk_count, sizeof(NwChunk *), chunk_cmp);
@@ -150,7 +160,7 @@ uint64_t nw_hash_world(const NexusWorld *w)
                         if (c->burn[vi]) { fnv_u32(&f, vi); fnv_u32(&f, c->burn[vi]); }
                 }
             }
-            free(sorted);
+            if (heap_sorted) free(sorted);
         }
     }
     return f.h;
@@ -238,6 +248,7 @@ size_t nw_serialize_hot(const NexusWorld *w, void *dst, size_t cap)
     wr_f32(&wr, w->hazard_damage);
     wr_f32(&wr, w->wind[0]); wr_f32(&wr, w->wind[1]); wr_f32(&wr, w->wind[2]);
     wr_f32(&wr, w->time_frac);
+    wr_f32(&wr, w->gravity); /* v3.1 */
     wr_u32(&wr, w->weather); wr_f32(&wr, w->weather_intensity);
     wr_u32(&wr, w->lightning);
     for (i = 0; i <= NW_MAT_SNOW; i++) wr_u32(&wr, w->inventory[i]);
@@ -304,6 +315,9 @@ NwStatus nw_deserialize_hot(NexusWorld *w, const void *src, size_t len)
     w->wind[0] = rd_f32(&rd); w->wind[1] = rd_f32(&rd); w->wind[2] = rd_f32(&rd);
     w->time_frac = rd_f32(&rd);
     if (!(w->time_frac >= 0.0f && w->time_frac < 1.0f)) w->time_frac = 0.3f;
+    w->gravity = rd_f32(&rd); /* v3.1 */
+    if (!(w->gravity >= 0.0f)) w->gravity = NW_GRAVITY;
+    if (w->gravity > 100.0f) w->gravity = 100.0f;
     w->weather = rd_u32(&rd);
     if (w->weather > NW_WEATHER_SNOW) w->weather = NW_WEATHER_CLEAR;
     w->weather_intensity = rd_f32(&rd);

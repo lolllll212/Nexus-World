@@ -164,6 +164,19 @@ class NexusVerifyReport(ctypes.Structure):
     ]
 
 
+class NexusPerfStats(ctypes.Structure):
+    _fields_ = [
+        ("ticks", ctypes.c_uint64),
+        ("substeps", ctypes.c_uint64),
+        ("chunk_lookups", ctypes.c_uint64),
+        ("chunk_cache_hits", ctypes.c_uint64),
+        ("raycasts", ctypes.c_uint64),
+        ("signal_cells", ctypes.c_uint64),
+        ("stress_supports", ctypes.c_uint64),
+    ]
+
+
+assert ctypes.sizeof(NexusPerfStats) == 56, ctypes.sizeof(NexusPerfStats)
 assert ctypes.sizeof(NexusObs) == 33560, ctypes.sizeof(NexusObs)
 assert ctypes.sizeof(NexusAction) == 52
 assert ctypes.sizeof(NexusGoalTerm) == 32
@@ -254,6 +267,12 @@ class _Lib:
         lib.nexus_world_set_weather.argtypes = [P, ctypes.c_uint32, ctypes.c_float]
         lib.nexus_world_gen_structures.restype = ctypes.c_int
         lib.nexus_world_gen_structures.argtypes = [P, ctypes.c_uint32]
+        lib.nexus_world_set_gravity.restype = ctypes.c_int
+        lib.nexus_world_set_gravity.argtypes = [P, ctypes.c_float]
+        lib.nexus_world_set_substeps.restype = ctypes.c_int
+        lib.nexus_world_set_substeps.argtypes = [P, ctypes.c_uint32]
+        lib.nexus_world_perf_stats.restype = ctypes.c_int
+        lib.nexus_world_perf_stats.argtypes = [P, ctypes.POINTER(NexusPerfStats)]
         lib.nexus_world_reset.restype = ctypes.c_int
         lib.nexus_world_reset.argtypes = [P, ctypes.c_uint32, ctypes.c_uint32,
                                           ctypes.POINTER(NexusObs)]
@@ -531,6 +550,23 @@ class NexusWorld:
         """Scatter trees/boulders/ruins over the current voxel surface."""
         self._check(self._lib.lib.nexus_world_gen_structures(
             self.handle, int(seed) & 0xFFFFFFFF))
+
+    def set_gravity(self, gravity: float):
+        """World gravity in m/s^2 (0 = space, 9.81 = Earth)."""
+        self._check(self._lib.lib.nexus_world_set_gravity(
+            self.handle, ctypes.c_float(gravity)))
+
+    def set_substeps(self, substeps: int):
+        """XPBD substeps per tick (1..16); trades accuracy for speed."""
+        self._check(self._lib.lib.nexus_world_set_substeps(
+            self.handle, int(substeps) & 0xFFFFFFFF))
+
+    def perf_stats(self) -> Dict[str, int]:
+        """Cumulative per-handle diagnostics counters (never hashed)."""
+        st = NexusPerfStats()
+        self._check(self._lib.lib.nexus_world_perf_stats(
+            self.handle, ctypes.byref(st)))
+        return {name: int(getattr(st, name)) for name, _ in NexusPerfStats._fields_}
 
     # -- stepping ---------------------------------------------------------
     def step(self, action=None, *, vec=None, tool_op=TOOL_NONE, signal_out=0,

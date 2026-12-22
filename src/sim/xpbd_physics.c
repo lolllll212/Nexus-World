@@ -268,6 +268,7 @@ static float creature_rand01(uint32_t id, uint32_t phase, uint32_t salt)
 static void physics_substep(NexusWorld *w, const NexusAction *act, float h)
 {
     float ew[3];
+    w->perf_substeps++; /* v3.1 diagnostics */
     weather_gust(w, ew);
     uint32_t i;
     /* integrate */
@@ -301,7 +302,7 @@ static void physics_substep(NexusWorld *w, const NexusAction *act, float h)
                     e->grounded = 0;
                 }
                 if (!e->grounded) {
-                    e->vel[1] -= NW_GRAVITY * gscale * h;
+                    e->vel[1] -= w->gravity * gscale * h;
                     if (act->move[2] > 0.5f && sub > 0.1f)
                         e->vel[1] += 25.0f * h * sub; /* swim up thrust */
                 } else if (e->vel[1] < 0.0f) e->vel[1] = 0.0f;
@@ -334,7 +335,7 @@ static void physics_substep(NexusWorld *w, const NexusAction *act, float h)
                         e->vel[1] = 5.0f; /* hop the obstacle */
                 }
                 if (!e->grounded) {
-                    e->vel[1] -= NW_GRAVITY * gscale * h;
+                    e->vel[1] -= w->gravity * gscale * h;
                 } else if (e->vel[1] < 0.0f) e->vel[1] = 0.0f;
                 if (e->vel[1] < -30.0f) e->vel[1] = -30.0f;
             } else {
@@ -345,7 +346,7 @@ static void physics_substep(NexusWorld *w, const NexusAction *act, float h)
                 e->vel[0] += ew[0] * wa * h;
                 e->vel[1] += ew[1] * wa * h;
                 e->vel[2] += ew[2] * wa * h;
-                e->vel[1] -= NW_GRAVITY * gscale * h;
+                e->vel[1] -= w->gravity * gscale * h;
                 if (sub > 0.05f) {
                     float dragf = 1.0f - 4.0f * h * sub;
                     if (dragf < 0.0f) dragf = 0.0f;

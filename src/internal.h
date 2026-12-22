@@ -105,6 +105,25 @@ struct NexusWorld {
     uint32_t joint_count;
     uint32_t joint_cap;
 
+    /* reusable per-world scratch buffer (v3.1 perf): tick solvers grow it
+     * once and reuse it instead of malloc/free every tick. Never held
+     * across calls into another scratch user; not hashed/serialised. */
+    uint8_t *scratch;
+    size_t   scratch_cap;
+    /* one-entry chunk page cache (v3.1 perf), invalidated whenever the
+     * page table changes (rebuild_slots / clear / sync replacement) */
+    NwChunk *chunk_cache;
+    int32_t  chunk_cache_c[3];
+    uint32_t chunk_cache_valid;
+    uint32_t chunk_cache_present;
+    /* diagnostics counters (v3.1): per-handle cumulative, not hashed */
+    uint64_t perf_substeps;
+    uint64_t perf_chunk_lookups;
+    uint64_t perf_chunk_hits;
+    uint64_t perf_raycasts;
+    uint64_t perf_signal_cells;
+    uint64_t perf_stress_supports;
+
     /* cached telemetry (refreshed every tick) */
     float    peak_stress_ratio;
     float    peak_stress_tick;
@@ -120,6 +139,7 @@ struct NexusWorld {
     float    hazard_proximity;  /* 1 while a hazard voxel touches the agent */
     float    wind[3];           /* environment wind acceleration (v2.4) */
     float    time_frac;         /* day/night clock 0..1 (v2.4) */
+    float    gravity;           /* world gravity m/s^2 (v3.1, default NW_GRAVITY) */
     uint32_t weather;           /* NwWeather (v3.0) */
     float    weather_intensity; /* 0..1 (v3.0) */
     uint32_t lightning;         /* ticks of lightning flash remaining (v3.0) */
@@ -209,6 +229,7 @@ void nw_build_occ(const NexusWorld *w, NexusObs *obs);
 /* --- world.c --- */
 int  nw_world_init_scene(NexusWorld *w, uint32_t seed);
 void nw_posture_reset_telemetry(NexusWorld *w);
+void *nw_scratch(NexusWorld *w, size_t bytes); /* grow-once reusable buffer */
 
 /* --- determinism.c persistence helpers --- */
 size_t nw_serialize_hot(const NexusWorld *w, void *dst, size_t cap);

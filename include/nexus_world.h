@@ -303,6 +303,24 @@ NW_API NwStatus    nexus_world_set_weather(NexusWorld *w, uint32_t weather, floa
  * Deterministic in seed; never overwrites existing voxels or spawn area. */
 NW_API NwStatus    nexus_world_gen_structures(NexusWorld *w, uint32_t seed);
 
+/* Simulation tuning (v3.1). Gravity is hashed/serialised/fork-copied
+ * like wind/time; substeps is part of the config (hot-state stored). */
+NW_API NwStatus    nexus_world_set_gravity(NexusWorld *w, float gravity);
+NW_API NwStatus    nexus_world_set_substeps(NexusWorld *w, uint32_t substeps);
+
+/* Diagnostics (v3.1): per-handle cumulative counters, never hashed. */
+typedef struct NexusPerfStats {
+    uint64_t ticks;
+    uint64_t substeps;
+    uint64_t chunk_lookups;
+    uint64_t chunk_cache_hits;
+    uint64_t raycasts;
+    uint64_t signal_cells;
+    uint64_t stress_supports;
+} NexusPerfStats; /* 56 B */
+
+NW_API NwStatus    nexus_world_perf_stats(const NexusWorld *w, NexusPerfStats *out);
+
 /* Persistence, flight-recorder replay & glTF export */
 NW_API NwStatus    nexus_world_save_wal(const NexusWorld *w, const char *path);
 NW_API NwStatus    nexus_world_load_wal(NexusWorld *w, const char *path);

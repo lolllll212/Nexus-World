@@ -42,6 +42,7 @@ int nw_rebuild_slots(NexusWorld *w)
 {
     uint32_t cap = w->slot_cap;
     uint32_t i;
+    w->chunk_cache_valid = 0; /* v3.1: page table changed, drop cached page */
     if (!cap || !w->slots) return -1;
     memset(w->slots, 0, cap * sizeof(NwChunk *));
     for (i = 0; i < w->chunk_count; i++) {

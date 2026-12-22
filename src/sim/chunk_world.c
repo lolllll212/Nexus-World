@@ -48,19 +48,35 @@ static int floordiv16(int32_t v)
 }
 static int local16(int32_t v) { int r = v & 15; return r < 0 ? r + 16 : r; }
 
-NwChunk *nw_chunk_find(const NexusWorld *w, int32_t cx, int32_t cy, int32_t cz)
+NwChunk *nw_chunk_find(const NexusWorld *w0, int32_t cx, int32_t cy, int32_t cz)
 {
+    NexusWorld *w = (NexusWorld *)w0; /* cache/counters are mutable diagnostics */
     uint32_t cap, h;
-    if (!w->slots || !w->slot_cap) return NULL;
+    if (!w || !w->slots || !w->slot_cap) return NULL;
+    w->perf_chunk_lookups++;
+    /* v3.1 one-entry page cache: voxel scans mostly stay inside one page */
+    if (w->chunk_cache_valid && w->chunk_cache_c[0] == cx &&
+        w->chunk_cache_c[1] == cy && w->chunk_cache_c[2] == cz) {
+        if (w->chunk_cache_present) w->perf_chunk_hits++;
+        return w->chunk_cache;
+    }
     cap = w->slot_cap;
     h = ((uint32_t)cx * 0x8da6b343u) ^ ((uint32_t)cy * 0xd8163841u) ^ ((uint32_t)cz * 0xcb1ab31fu);
     h ^= h >> 16;
     h &= (cap - 1);
     while (w->slots[h]) {
         NwChunk *c = w->slots[h];
-        if (c->c[0] == cx && c->c[1] == cy && c->c[2] == cz) return c;
+        if (c->c[0] == cx && c->c[1] == cy && c->c[2] == cz) {
+            w->chunk_cache = c;
+            w->chunk_cache_c[0] = cx; w->chunk_cache_c[1] = cy; w->chunk_cache_c[2] = cz;
+            w->chunk_cache_present = 1; w->chunk_cache_valid = 1;
+            return c;
+        }
         h = (h + 1) & (cap - 1);
     }
+    w->chunk_cache = NULL;
+    w->chunk_cache_c[0] = cx; w->chunk_cache_c[1] = cy; w->chunk_cache_c[2] = cz;
+    w->chunk_cache_present = 0; w->chunk_cache_valid = 1;
     return NULL;
 }
 
@@ -79,6 +95,8 @@ NwChunk *nw_chunk_find_or_create(NexusWorld *w, int32_t cx, int32_t cy, int32_t 
 void nw_world_clear_chunks(NexusWorld *w)
 {
     uint32_t i;
+    w->chunk_cache_valid = 0;
+    w->chunk_cache = NULL;
     for (i = 0; i < w->chunk_count; i++) nw_chunk_release(w->chunks[i]);
     w->chunk_count = 0;
     if (w->slots && w->slot_cap) memset(w->slots, 0, w->slot_cap * sizeof(NwChunk *));
@@ -207,7 +225,12 @@ int nw_door_powered(const NexusWorld *w, int32_t x, int32_t y, int32_t z)
     return 0;
 }
 
-typedef struct { int32_t x, y, z; uint8_t mat; } SigCell;
+typedef struct {
+    int32_t x, y, z;
+    uint8_t mat;
+    int32_t lx, ly, lz;   /* chunk-local coords (v3.1: fast neighbour reads) */
+    NwChunk *chunk;
+} SigCell;
 
 void nw_update_signals(NexusWorld *w)
 {
@@ -233,21 +256,24 @@ void nw_update_signals(NexusWorld *w)
         for (lx = 0; lx < 16; lx++) {
             uint8_t m = c->vox[lx + 16 * lz + 256 * ly];
             if (m == NW_MAT_WIRE || m == NW_MAT_SENSOR || m == NW_MAT_ACTUATOR) {
-                if (ncells >= cap) {
+                if (ncells >= cap) { /* v3.1: grow-once per-world scratch */
                     size_t ncap = cap ? cap * 2 : 256;
-                    SigCell *np = (SigCell *)realloc(cells, ncap * sizeof(SigCell));
-                    if (!np) { free(cells); return; }
+                    SigCell *np = (SigCell *)nw_scratch(w, ncap * sizeof(SigCell));
+                    if (!np) return;
                     cells = np; cap = ncap;
                 }
                 cells[ncells].x = c->c[0] * 16 + lx;
                 cells[ncells].y = c->c[1] * 16 + ly;
                 cells[ncells].z = c->c[2] * 16 + lz;
                 cells[ncells].mat = m;
+                cells[ncells].lx = lx; cells[ncells].ly = ly; cells[ncells].lz = lz;
+                cells[ncells].chunk = c;
                 ncells++;
             }
         }
     }
-    if (ncells == 0) { free(cells); return; }
+    w->perf_signal_cells += (uint64_t)ncells;
+    if (ncells == 0) return;
     if (w->entity_count) {
         acx = floordiv16((int32_t)floorf(w->entities[0].pos[0]));
         acy = floordiv16((int32_t)floorf(w->entities[0].pos[1]));
@@ -256,7 +282,7 @@ void nw_update_signals(NexusWorld *w)
     /* sources */
     for (i = 0; i < ncells; i++) {
         SigCell *s = &cells[i];
-        NwChunk *c = nw_chunk_find(w, floordiv16(s->x), floordiv16(s->y), floordiv16(s->z));
+        NwChunk *c = s->chunk; /* v3.1: stored page, no hash lookup */
         uint8_t lvl = 0;
         if (!c) continue;
         if (s->mat == NW_MAT_SENSOR) {
@@ -276,8 +302,7 @@ void nw_update_signals(NexusWorld *w)
             }
         }
         if (lvl) {
-            int lx = local16(s->x), ly = local16(s->y), lz = local16(s->z);
-            c->sigvox[lx + 16 * lz + 256 * ly] = lvl;
+            c->sigvox[s->lx + 16 * s->lz + 256 * s->ly] = lvl;
         }
     }
     /* relaxation to fixpoint (bounded sweeps; wires are short by design) */
@@ -288,25 +313,25 @@ void nw_update_signals(NexusWorld *w)
             int changed = 0;
             for (i = 0; i < ncells; i++) {
                 SigCell *s = &cells[i];
-                int cur = nw_signal_at(w, s->x, s->y, s->z);
+                int cur = s->chunk->sigvox[s->lx + 16 * s->lz + 256 * s->ly];
                 int best = cur, k;
                 for (k = 0; k < 6; k++) {
-                    int v = nw_signal_at(w, s->x + d[k][0], s->y + d[k][1], s->z + d[k][2]);
+                    int32_t nlx = s->lx + d[k][0], nly = s->ly + d[k][1], nlz = s->lz + d[k][2];
+                    int v;
+                    if (nlx >= 0 && nlx < 16 && nly >= 0 && nly < 16 && nlz >= 0 && nlz < 16)
+                        v = s->chunk->sigvox[nlx + 16 * nlz + 256 * nly];
+                    else /* boundary: fall back to the hashed lookup (rare) */
+                        v = nw_signal_at(w, s->x + d[k][0], s->y + d[k][1], s->z + d[k][2]);
                     if (v > best) best = v;
                 }
                 if (best > cur) {
-                    NwChunk *c = nw_chunk_find(w, floordiv16(s->x), floordiv16(s->y), floordiv16(s->z));
-                    if (c) {
-                        int lx = local16(s->x), ly = local16(s->y), lz = local16(s->z);
-                        c->sigvox[lx + 16 * lz + 256 * ly] = (uint8_t)best;
-                    }
+                    s->chunk->sigvox[s->lx + 16 * s->lz + 256 * s->ly] = (uint8_t)best;
                     changed = 1;
                 }
             }
             if (!changed) break;
         }
     }
-    free(cells);
 }
 
 int nw_voxel_solid(const NexusWorld *w, int32_t x, int32_t y, int32_t z)
@@ -511,8 +536,8 @@ void nw_update_water(NexusWorld *w)
             if (m != NW_MAT_WATER && m != NW_MAT_SNOW) continue;
             if (n >= cap) {
                 size_t ncap = cap ? cap * 2 : 256;
-                WaterCell *np = (WaterCell *)realloc(cells, ncap * sizeof(WaterCell));
-                if (!np) { free(cells); return; }
+                WaterCell *np = (WaterCell *)nw_scratch(w, ncap * sizeof(WaterCell));
+                if (!np) return;
                 cells = np; cap = ncap;
             }
             cells[n].x = c->c[0] * 16 + lx;
@@ -522,7 +547,7 @@ void nw_update_water(NexusWorld *w)
             n++;
         }
     }
-    if (!n) { free(cells); return; }
+    if (!n) return;
     qsort(cells, n, sizeof(WaterCell), water_cmp);
     for (i = 0; i < n; i++) {
         int32_t x = cells[i].x, y = cells[i].y, z = cells[i].z;
@@ -597,7 +622,6 @@ void nw_update_water(NexusWorld *w)
         }
         (void)moved;
     }
-    free(cells);
 }
 
 /* ---------------------------------------------------------------- fire */
@@ -634,8 +658,8 @@ void nw_update_fire(NexusWorld *w)
             if (c->vox[lx + 16 * lz + 256 * ly] != NW_MAT_FIRE) continue;
             if (n >= cap) {
                 size_t ncap = cap ? cap * 2 : 256;
-                WaterCell *np = (WaterCell *)realloc(cells, ncap * sizeof(WaterCell));
-                if (!np) { free(cells); return; }
+                WaterCell *np = (WaterCell *)nw_scratch(w, ncap * sizeof(WaterCell));
+                if (!np) return;
                 cells = np; cap = ncap;
             }
             cells[n].x = c->c[0] * 16 + lx;
@@ -645,7 +669,7 @@ void nw_update_fire(NexusWorld *w)
             n++;
         }
     }
-    if (!n) { free(cells); return; }
+    if (!n) return;
     qsort(cells, n, sizeof(WaterCell), water_cmp);
     for (i = 0; i < n; i++) {
         int32_t x = cells[i].x, y = cells[i].y, z = cells[i].z;
@@ -670,7 +694,6 @@ void nw_update_fire(NexusWorld *w)
             }
         }
     }
-    free(cells);
 }
 
 /* ---------------------------------------------------------- structures */

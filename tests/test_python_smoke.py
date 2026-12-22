@@ -297,6 +297,39 @@ def main():
           and sh["s_a"] != sh["s_c"],
           "python structures deterministic per seed")
 
+    # v3.1 tuning + diagnostics: gravity, substeps, perf counters
+    tops = {}
+    for tag, grav in (("moon", 1.0), ("earth", 9.81)):
+        with NexusWorld(seed=87) as w:
+            w.reset(87)
+            w.set_gravity(grav)
+            w.step(tool_op=ne.TOOL_SPAWN_BLOCK,
+                   vec=[0, 0, 0, 0, 0, -6, 5, -6, ne.MAT_WOOD])
+            o = None
+            for _ in range(30):
+                o = w.step([0, 0, 0, 0, 0, 0, 0, 0, 0])
+            cube = occ_to_cube(o["occ"]).copy()
+            col = [y for y in range(16) if cube[2, y, 4]]  # world (-6, y, -4)
+            tops[tag] = max(col) if col else -1
+    check(tops["moon"] > tops["earth"],
+          "python low gravity keeps dropped block higher")
+    with NexusWorld(seed=89) as w:
+        w.reset(89)
+        w.set_substeps(2)
+        try:
+            w.set_substeps(99)
+            rejected = False
+        except ne.NexusError:
+            rejected = True
+        check(rejected, "python set_substeps rejects out-of-range")
+        before = w.perf_stats()
+        for _ in range(10):
+            w.step([0, 0, 0, 0, 0, 0, 0, 0, 0])
+        after = w.perf_stats()
+        check(after["substeps"] - before["substeps"] == 20
+              and after["chunk_lookups"] > before["chunk_lookups"],
+              "python perf_stats counters advance (20 substeps / 10 ticks)")
+
     # Gymnasium wrapper (only when gymnasium is installed)
     try:
         import gymnasium as gym  # noqa: F401

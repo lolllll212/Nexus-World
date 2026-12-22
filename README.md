@@ -138,6 +138,26 @@ uint64_t h = nexus_world_state_hash(w);             // fork/replay audits
   network. Shelter score = fraction of 14 escape rays blocked within 4 m
   — survival pressure with real geometry behind it.
 
+## v3.1 upgrades — optimization & tuning
+
+- **Zero steady-state tick allocations:** per-world grow-once scratch
+  buffers replace per-tick `malloc`/`free` in the stress pass, signal
+  solve, cellular water/fire updates, state-hash chunk sorting, and the
+  blueprint gate's egress BFS.
+- **Stress pass computes supporters once** (was 3× per entity per tick:
+  load loop + two margin queries), with single-pass voxel support;
+  semantics and all 108 prior checks unchanged. Provable via the new
+  `stress_supports` counter: exactly 1 scan per entity per tick.
+- **One-entry chunk page cache** in `nw_chunk_find` (invalidated on every
+  page-table mutation) — ~1/3 of lookups hit it in the C test workload.
+- **Signal relaxation** reads same-page neighbours directly instead of
+  re-hashing per neighbour per sweep.
+- **New tuning APIs:** `nexus_world_set_gravity` (hashed/serialised —
+  moon/space scenarios) and `nexus_world_set_substeps` (accuracy/speed
+  knob at runtime), plus `nexus_world_perf_stats` diagnostics
+  (ticks/substeps/lookups/cache hits/raycasts/signal cells/supports).
+- Test gate: 108 → **119 C checks**; Python smoke extended.
+
 ## v3.0 upgrades
 
 - **Fire materials** (`NW_MAT_FIRE`, `NW_MAT_LEAF`, `NW_MAT_SNOW`):
@@ -259,12 +279,12 @@ target 6C/12T 7535HS:
 
 | Metric | Measured (sandbox) | Target (7535HS) |
 |---|---|---|
-| physics + 16³ occ, single | **20,350 steps/s** | 15k–40k+ |
-| physics + 16³ occ, batch ×12 | **38,425 steps/s** | — |
-| physics + 64×64 rays, single | 481 steps/s | 1.5k–6k+ (batch) |
-| physics + 64×64 rays, batch ×12 | 1,100 steps/s | frame-skip 2–4 ticks |
-| CoW fork create+destroy | 0.7 µs | hot slab ~64–256 KB |
-| hot-state (starter world) | 21,958 B | — |
+| physics + 16³ occ, single | **22,568 steps/s** | 15k–40k+ |
+| physics + 16³ occ, batch ×12 | **41,029 steps/s** | — |
+| physics + 64×64 rays, single | 489 steps/s | 1.5k–6k+ (batch) |
+| physics + 64×64 rays, batch ×12 | 1,083 steps/s | frame-skip 2–4 ticks |
+| CoW fork create+destroy | 0.8 µs | hot slab ~64–256 KB |
+| hot-state (starter world) | 21,962 B | — |
 
 Run `build/bench_throughput` on your machine for your numbers. The
 engine is CPU-only (0 MB VRAM headless), leaving the RTX 3050 4 GB
@@ -273,7 +293,7 @@ free for the PyTorch world model / policy.
 ## Tests
 
 ```sh
-make test                          # C: 108 checks (determinism kernel gate)
+make test                          # C: 119 checks (determinism kernel gate)
 ./build/bench_throughput           # budgets above, live
 python3 tests/test_python_smoke.py # ctypes/NumPy, batch, gate, GLB, WAL, MCP
 ```

@@ -225,6 +225,7 @@ int nw_raycast(NexusWorld *w, const float origin[3], const float dir[3],
                float out_normal[3], uint32_t *out_entity_id)
 {
     float ne[3] = {0, 0, 0}, nv[3] = {0, 0, 0};
+    if (w) w->perf_raycasts++; /* v3.1 diagnostics */
     uint32_t eid = 0;
     int emat = 0, vmat = 0;
     float te = ray_entities(w, origin, dir, max_dist, &eid, &emat, ne);

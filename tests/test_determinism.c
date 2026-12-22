@@ -989,6 +989,120 @@ int main(void)
         nexus_world_destroy(ws);
     }
 
+    /* Gravity + substeps + perf stats (v3.1) */
+    {
+        int trial, tops[2];
+        uint64_t ghash[2];
+        for (trial = 0; trial < 2; trial++) {
+            NexusWorld *wg = make_world(87);
+            NexusAction a;
+            int topy = -1, x;
+            (void)nexus_world_reset(wg, 87, NW_OBS_FLAG_OCC_ONLY, obs);
+            if (trial == 0)
+                CHECK(nexus_world_set_gravity(wg, 1.0f) == NW_OK, "set_gravity ok");
+            else
+                (void)nexus_world_set_gravity(wg, 9.81f);
+            memset(&a, 0, sizeof(a));
+            a.tool_op = NW_TOOL_SPAWN_BLOCK;
+            a.tool_param[0] = -6.0f; a.tool_param[1] = 5.0f; a.tool_param[2] = -6.0f;
+            a.tool_param[3] = (float)NW_MAT_WOOD;
+            (void)nexus_world_step(wg, &a, 1, NW_OBS_FLAG_OCC_ONLY, obs);
+            for (t = 0; t < 30; t++) {
+                memset(&a, 0, sizeof(a));
+                (void)nexus_world_step(wg, &a, 1, NW_OBS_FLAG_OCC_ONLY, obs);
+            }
+            for (x = 0; x <= 10; x++)
+                if (occ_bit(obs, -6, x, -4)) topy = x; /* spawn z = 2 fwd - 6 */
+            tops[trial] = topy;
+            ghash[trial] = nexus_world_state_hash(wg);
+            nexus_world_destroy(wg);
+        }
+        printf("     gravity: moon top=%d earth top=%d\n", tops[0], tops[1]);
+        CHECK(tops[0] > tops[1] && ghash[0] != ghash[1],
+              "low gravity keeps the dropped block airborne longer");
+        /* gravity round-trips through hot-state */
+        {
+            NexusWorld *wg = make_world(88);
+            NexusWorld *wg2 = make_world(88);
+            void *blob;
+            size_t bs;
+            (void)nexus_world_reset(wg, 88, NW_OBS_FLAG_OCC_ONLY, obs);
+            (void)nexus_world_set_gravity(wg, 2.5f);
+            bs = nexus_world_hot_state_size(wg);
+            blob = malloc(bs);
+            CHECK(nexus_world_save_hot_state(wg, blob, bs) == NW_OK, "save gravity hot-state");
+            (void)nexus_world_reset(wg2, 88, NW_OBS_FLAG_OCC_ONLY, obs);
+            CHECK(nexus_world_load_hot_state(wg2, blob, bs) == NW_OK &&
+                  nexus_world_state_hash(wg2) == nexus_world_state_hash(wg),
+                  "gravity survives hot-state round-trip (hash equal)");
+            free(blob);
+            nexus_world_destroy(wg);
+            nexus_world_destroy(wg2);
+        }
+        /* substeps: validation + observable divergence */
+        {
+            NexusWorld *ws = make_world(89);
+            uint64_t h1, h2;
+            NexusAction a;
+            (void)nexus_world_reset(ws, 89, NW_OBS_FLAG_OCC_ONLY, obs);
+            CHECK(nexus_world_set_substeps(ws, 2u) == NW_OK, "set_substeps ok");
+            CHECK(nexus_world_set_substeps(ws, 99u) == NW_ERR_INVALID_ARG,
+                  "set_substeps rejects out-of-range");
+            memset(&a, 0, sizeof(a));
+            a.tool_op = NW_TOOL_SPAWN_BLOCK;
+            a.tool_param[1] = 5.0f; a.tool_param[3] = (float)NW_MAT_WOOD;
+            (void)nexus_world_step(ws, &a, 1, NW_OBS_FLAG_OCC_ONLY, obs);
+            for (t = 0; t < 60; t++) {
+                memset(&a, 0, sizeof(a));
+                (void)nexus_world_step(ws, &a, 1, NW_OBS_FLAG_OCC_ONLY, obs);
+            }
+            h1 = nexus_world_state_hash(ws);
+            nexus_world_destroy(ws);
+            ws = make_world(89);
+            (void)nexus_world_reset(ws, 89, NW_OBS_FLAG_OCC_ONLY, obs);
+            (void)nexus_world_set_substeps(ws, 1u);
+            memset(&a, 0, sizeof(a));
+            a.tool_op = NW_TOOL_SPAWN_BLOCK;
+            a.tool_param[1] = 5.0f; a.tool_param[3] = (float)NW_MAT_WOOD;
+            (void)nexus_world_step(ws, &a, 1, NW_OBS_FLAG_OCC_ONLY, obs);
+            for (t = 0; t < 60; t++) {
+                memset(&a, 0, sizeof(a));
+                (void)nexus_world_step(ws, &a, 1, NW_OBS_FLAG_OCC_ONLY, obs);
+            }
+            h2 = nexus_world_state_hash(ws);
+            CHECK(h1 != h2, "substep count enters the state hash (config-divergent worlds)");
+            nexus_world_destroy(ws);
+        }
+        /* perf stats: counters advance with simulated work */
+        {
+            NexusWorld *wp = make_world(90);
+            NexusPerfStats s0, s1;
+            NexusAction a;
+            (void)nexus_world_reset(wp, 90, NW_OBS_FLAG_OCC_ONLY, obs);
+            memset(&s0, 0, sizeof(s0));
+            CHECK(nexus_world_perf_stats(wp, &s0) == NW_OK, "perf_stats callable");
+            for (t = 0; t < 10; t++) {
+                memset(&a, 0, sizeof(a));
+                (void)nexus_world_step(wp, &a, 1, NW_OBS_FLAG_OCC_ONLY, obs);
+            }
+            memset(&s1, 0, sizeof(s1));
+            (void)nexus_world_perf_stats(wp, &s1);
+            printf("     perf: substeps +%llu lookups +%llu hits +%llu supports +%llu\n",
+                   (unsigned long long)(s1.substeps - s0.substeps),
+                   (unsigned long long)(s1.chunk_lookups - s0.chunk_lookups),
+                   (unsigned long long)(s1.chunk_cache_hits - s0.chunk_cache_hits),
+                   (unsigned long long)(s1.stress_supports - s0.stress_supports));
+            CHECK(s1.substeps - s0.substeps == 40u,
+                  "perf substeps counter tracks 4 substeps x 10 ticks");
+            CHECK(s1.chunk_lookups > s0.chunk_lookups &&
+                  s1.chunk_cache_hits > s0.chunk_cache_hits,
+                  "chunk page cache serves repeated lookups");
+            CHECK(s1.stress_supports > s0.stress_supports,
+                  "stress supporter scans counted");
+            nexus_world_destroy(wp);
+        }
+    }
+
     /* Stress fracture: a tall wood tower must crush its base eventually.
      * Spawn 14 wood blocks stacked at one spot via repeated spawn+lifts. */
     {

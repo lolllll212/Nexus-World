@@ -46,6 +46,21 @@ static NexusWorld *world_alloc(const NexusWorldConfig *cfg)
     return w;
 }
 
+void *nw_scratch(NexusWorld *w, size_t bytes)
+{
+    size_t cap;
+    uint8_t *np;
+    if (!w) return NULL;
+    if (bytes <= w->scratch_cap) return w->scratch;
+    cap = w->scratch_cap ? w->scratch_cap : 8192;
+    while (cap < bytes) cap *= 2;
+    np = (uint8_t *)realloc(w->scratch, cap);
+    if (!np) return (bytes <= w->scratch_cap) ? w->scratch : NULL;
+    w->scratch = np;
+    w->scratch_cap = cap;
+    return np;
+}
+
 void nexus_world_destroy(NexusWorld *w)
 {
     if (!w) return;
@@ -55,6 +70,7 @@ void nexus_world_destroy(NexusWorld *w)
     free(w->slots);
     free(w->joints);
     free(w->replay);
+    free(w->scratch);
     free(w);
 }
 
@@ -83,6 +99,7 @@ void nw_posture_reset_telemetry(NexusWorld *w)
     w->hazard_proximity = 0;
     w->wind[0] = w->wind[1] = w->wind[2] = 0.0f;
     w->time_frac = 0.3f; /* morning */
+    w->gravity = NW_GRAVITY;
     w->weather = NW_WEATHER_CLEAR;
     w->weather_intensity = 0.0f;
     w->lightning = 0;
@@ -237,6 +254,43 @@ NwStatus nexus_world_set_weather(NexusWorld *w, uint32_t weather, float intensit
     if (intensity > 1.0f) intensity = 1.0f;
     w->weather = weather;
     w->weather_intensity = intensity;
+    return NW_OK;
+}
+
+NwStatus nexus_world_set_gravity(NexusWorld *w, float gravity)
+{
+    if (!w) return NW_ERR_INVALID_ARG;
+    if (!nw_finite_f(gravity)) {
+        nw_set_error(w, "gravity is not finite");
+        return NW_ERR_NAN_DETECTED;
+    }
+    if (gravity < 0.0f) gravity = 0.0f;
+    if (gravity > 100.0f) gravity = 100.0f;
+    w->gravity = gravity;
+    return NW_OK;
+}
+
+NwStatus nexus_world_set_substeps(NexusWorld *w, uint32_t substeps)
+{
+    if (!w) return NW_ERR_INVALID_ARG;
+    if (substeps < 1u || substeps > 16u) {
+        nw_set_error(w, "substeps must be in [1,16]");
+        return NW_ERR_INVALID_ARG;
+    }
+    w->cfg.substeps = substeps;
+    return NW_OK;
+}
+
+NwStatus nexus_world_perf_stats(const NexusWorld *w, NexusPerfStats *out)
+{
+    if (!w || !out) return NW_ERR_INVALID_ARG;
+    out->ticks = w->tick;
+    out->substeps = w->perf_substeps;
+    out->chunk_lookups = w->perf_chunk_lookups;
+    out->chunk_cache_hits = w->perf_chunk_hits;
+    out->raycasts = w->perf_raycasts;
+    out->signal_cells = w->perf_signal_cells;
+    out->stress_supports = w->perf_stress_supports;
     return NW_OK;
 }
 
@@ -399,6 +453,13 @@ NwStatus nexus_world_fork(const NexusWorld *trunk, NexusWorld **out_fork)
     f->hazard_proximity = src->hazard_proximity;
     memcpy(f->wind, src->wind, sizeof(f->wind));
     f->time_frac = src->time_frac;
+    f->gravity = src->gravity;
+    f->perf_substeps = src->perf_substeps;
+    f->perf_chunk_lookups = src->perf_chunk_lookups;
+    f->perf_chunk_hits = src->perf_chunk_hits;
+    f->perf_raycasts = src->perf_raycasts;
+    f->perf_signal_cells = src->perf_signal_cells;
+    f->perf_stress_supports = src->perf_stress_supports;
     f->weather = src->weather;
     f->weather_intensity = src->weather_intensity;
     f->lightning = src->lightning;
@@ -445,6 +506,7 @@ NwStatus nexus_world_sync_dirty_chunks(NexusWorld *dst, const NexusWorld *src)
                 if (d->chunks[k] == dc) { d->chunks[k] = sc; break; }
             nw_chunk_retain(sc);
             nw_chunk_release(dc);
+            d->chunk_cache_valid = 0; /* cached page may have been freed */
             changed = 1;
         }
     }

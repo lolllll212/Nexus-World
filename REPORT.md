@@ -4,7 +4,7 @@
 calibrated for a Ryzen 5 7535HS / 16 GB DDR5 / RTX 3050 4 GB machine.*
 
 This report documents everything implemented in the repository from the
-first commit (`5489f33`, v1) through v3.0, the current HEAD of
+first commit (`5489f33`, v1) through v3.1, the current HEAD of
 `arena/bfe34841-nexus-world`.
 
 ---
@@ -165,11 +165,29 @@ All hashed, serialised and fork-copied. **86 C checks.**
   MCP gains `set_weather` / `gen_terrain` / `gen_structures`.
   **108 C checks.**
 
+### v3.1 — Optimization, tuning, diagnostics (current HEAD)
+- **Allocation-free steady state:** per-world grow-once scratch buffers
+  (`nw_scratch`) replace per-tick malloc/free in stress, signal solve,
+  cellular water/fire, state-hash chunk sorting, and egress BFS.
+- **Stress pass:** supporter areas computed once per entity per tick
+  (previously 3×: load loop + world margin + agent margin), single-pass
+  voxel support scan, support arrays swap-maintained across fractures.
+  Semantics unchanged — all pre-existing checks pass untouched.
+- **Chunk page cache:** one-entry cache in `nw_chunk_find`, invalidated
+  on every page-table mutation (rebuild/clear/CoW/sync); ~1/3 hit rate
+  on the test workload. Signal relaxation reads same-page neighbours
+  directly.
+- **Tuning APIs:** `nexus_world_set_gravity` (world state, default
+  9.81) and `nexus_world_set_substeps` (1..16, enters the hash), plus
+  `nexus_world_perf_stats` cumulative diagnostics (substeps, chunk
+  lookups/hits, raycasts, signal cells, stress supports) — the counters
+  make the optimizations above directly measurable. **119 C checks.**
+
 ## 4. Determinism contract
 
 Hashed (FNV-1a 64) and serialised in hot-state/WAL: tick, RNG state,
 seed, yaw/pitch, signal/energy accounting, hazard damage, wind, time,
-**weather + lightning**, **inventory**, fractured count, goal descriptor,
+**gravity**, **substep count**, **weather + lightning**, **inventory**, fractured count, goal descriptor,
 held link, every entity (adjacency-sorted slab order), rope joints, and
 every chunk page (coordinate order) including **sparse burn timers**.
 Recomputed on load (never serialised): maintained cell counts
@@ -192,12 +210,12 @@ the header and covered by tests rather than hidden.
 
 | Metric | Measured |
 |---|---|
-| physics + occ, single | ~20,350 steps/s |
-| physics + occ, batch ×12 | ~38,425 steps/s |
-| physics + 64×64 rays, single | ~481 steps/s |
-| physics + 64×64 rays, batch ×12 | ~1,100 steps/s |
-| CoW fork create+destroy | ~0.7 µs |
-| hot-state (starter world) | 21,958 B (burn timers are sparse) |
+| physics + occ, single | ~22,568 steps/s |
+| physics + occ, batch ×12 | ~41,029 steps/s |
+| physics + 64×64 rays, single | ~489 steps/s |
+| physics + 64×64 rays, batch ×12 | ~1,083 steps/s |
+| CoW fork create+destroy | ~0.8 µs |
+| hot-state (starter world) | 21,962 B (burn timers are sparse) |
 | greedy `.glb` (starter world) | ~13.4 KB (naive meshing ≈ 1.0 MB) |
 
 ## 6. Tests
@@ -208,7 +226,8 @@ the header and covered by tests rather than hidden.
   day/night, terrain, inventory, fire spread/extinguish, rain/snow/
   lightning, creatures, structures), plus SHM round-trip, NaN
   rejection, batch≡single hashes and stress fracture. Growth:
-  54 → 64 → 71 → 75 → 86 → **108**.
+  54 → 64 → 71 → 75 → 86 → 108 → **119** (v3.1 adds gravity,
+  substeps and perf-counter checks).
 - **Python smoke:** `python3 tests/test_python_smoke.py` — ctypes/NumPy
   zero-copy views, hot-state replay, fork CoW + sync, GoalVM, blueprint
   gate, Netron bridge + CEGIS, GLB header/greedy vertex count, WAL and
