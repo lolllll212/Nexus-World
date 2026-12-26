@@ -9,12 +9,20 @@
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+#ifdef _WIN32
+#define NOMINMAX
+#include <windows.h> /* GetTickCount64: MSVC CRT has no clock_gettime */
+#endif
 
 static double now_s(void)
 {
+#ifdef _WIN32
+    return (double)GetTickCount64() * 1e-3;
+#else
     struct timespec ts;
     clock_gettime(CLOCK_MONOTONIC, &ts);
     return (double)ts.tv_sec + (double)ts.tv_nsec * 1e-9;
+#endif
 }
 
 static NexusWorld *make_world(uint32_t seed, uint32_t max_ent)
