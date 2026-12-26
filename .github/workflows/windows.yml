@@ -89,7 +89,14 @@ jobs:
           }
 
       - name: Benchmark (CI VM figures)
-        run: .\build\Release\bench_throughput.exe
+        shell: pwsh
+        run: |
+          .\build\Release\bench_throughput.exe 2>&1 | Tee-Object -FilePath bench.log
+          $code = $LASTEXITCODE
+          Select-String -Path bench.log -Pattern 'steps/s|us/fork|hot-state' | ForEach-Object {
+            Write-Host "::notice::bench $($_.Line.Trim())"
+          }
+          if ($code -ne 0) { exit $code }
 
       - name: Viewer snapshot-only smoke
         run: .\build\Release\nexus_viewer.exe --snapshot-only
