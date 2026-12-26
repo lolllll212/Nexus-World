@@ -180,8 +180,8 @@ writes stable/moved/unstable verdicts. `apply_prototype` /
 `save_prototype` also return `proto_cells` + `proto_origin` so
 stamped prototypes register as editor objects. The Godot client
 needs Godot 4.x to run (unavailable in the CI sandbox — the bridge
-side is fully tested: 64 Python smoke + 17 bridge checks, C suite
-135/135).
+side is fully tested: 73 Python smoke + 17 bridge checks, C suite
+151/151; the Windows/MSVC build is CI-verified (below)).
 
 ## v3.3.1 — integrity & raycast follow-up
 
@@ -223,6 +223,30 @@ side is fully tested: 64 Python smoke + 17 bridge checks, C suite
   (`mcp_adapter.py`). State-hash divergence is **never** surprise:
   it is a determinism bug on a separate strict channel
   (`check_hash` / `assert_hash_equal`, replay verifier).
+
+- **Windows validation (CI-verified, same release):** GitHub Actions
+  `windows-latest` builds MSVC `/O2 /arch:AVX2 /fp:precise /openmp`
+  with `-DNEXUS_VIEWER=ON` clean; C gate (151) + differential ray
+  fuzz + Python smoke (73) + bridge (17) all green, and the M0
+  scenario hash is **bit-identical to Linux** (`7b3face2afbd32e1`).
+  CI bench on the shared VM (not target hardware): occ ~19.5k/s
+  single / ~49.3k batch×12; raycast ~773/s / ~1,608. For real
+  7535HS figures run `scripts/windows_validation.ps1` (builds,
+  tests, logs bench to `windows_bench_log.txt`, and soaks the
+  read-only viewer against a live SHM publisher for 60 s).
+- **Hardening found by the Windows pass:** OpenMP-2.0 signed batch
+  loop index; bench timer ported off `clock_gettime`; new public
+  `nexus_world_voxel_get` export (the bridge had bound an internal
+  symbol that the Windows DLL never exported — `save_prototype`
+  was silently broken there); SHM true read-only attach
+  (`OpenFileMappingA(FILE_MAP_READ)` / POSIX `O_RDONLY`) with a
+  publish-through-read-only guard; NRP4 header offsets pinned by
+  packed-struct static asserts + a runtime layout audit;
+  differential ray fuzz in `tests/test_ray_fuzz.c` (20k rays vs an
+  independent reference DDA — exact identity within a hit kind,
+  1 epsilon tie-flip; `solid_count` brute-force audits after
+  sculpt/weld/hot-load/sync); `SurpriseMonitor` Winsorized EMA
+  updates + streak-triggered regime re-baseline + burst dedup.
 
 ## v3.1 upgrades — optimization & tuning
 
@@ -379,7 +403,7 @@ free for the PyTorch world model / policy.
 ## Tests
 
 ```sh
-make test                          # C: 135 checks (determinism kernel gate)
+make test                          # C: 151 checks + ray fuzz (determinism kernel gate)
 ./build/bench_throughput           # budgets above, live
 python3 tests/test_python_smoke.py # ctypes/NumPy, batch, gate, GLB, WAL, MCP
 ```

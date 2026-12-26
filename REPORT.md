@@ -299,8 +299,72 @@ All hashed, serialised and fork-copied. **86 C checks.**
   assert/dump semantics (`check_hash` strict mode,
   `assert_hash_equal`, replay verifier). Also fixed a latent
   `NumpyLatentPredictor.predict` single-sample crash on this path.
-- **Verification:** C **135/135**, Python smoke **64** checks,
+- **Verification:** C **151/151** + ray fuzz, Python smoke **73** checks,
   bridge 17 — all green.
+
+#### Windows validation & hardening (v3.3.1, same release cycle)
+
+- **CI-verified MSVC build:** `.github/workflows/windows.yml` runs on
+  `windows-latest`: CMake `-DNEXUS_VIEWER=ON`, MSVC
+  `/O2 /arch:AVX2 /fp:precise /W4 /openmp`. The OpenMP surface is the
+  single `#pragma omp parallel for schedule(dynamic, 1)` in
+  `nexus_world_step_batch` — OpenMP 2.0 legal after changing its loop
+  variable to a signed `int32_t` (MSVC's OpenMP 2.0 runtime rejects
+  unsigned iteration variables). Full gates green on Windows: C
+  determinism **151/151**, differential ray fuzz, Python smoke
+  **73**, bridge 17.
+- **Cross-platform determinism confirmed:** the M0 scenario
+  (seed 42, scripted 1500 ticks) hashes to `7b3face2afbd32e1` on
+  **both** Linux/gcc and Windows/MSVC — the test prints an
+  `M0HASH=` line and CI compares it against the Linux pin. MSVC
+  `/fp:precise` + GCC `-ffp-contract=off` really are bit-identical
+  here (the scenario is trig-fed, so this also covers libm ulp
+  agreement for the exercised paths).
+- **Bugs the Windows pass actually found (all fixed):**
+  `bench_throughput.c` used POSIX `clock_gettime` (→ `GetTickCount64`
+  under `_WIN32`); the Godot bridge bound the *internal*
+  `nw_voxel_get`, absent from DLL exports (Linux `.so` default
+  visibility hid it) — new public `nexus_world_voxel_get` export
+  (additive ABI), `save_prototype` was silently broken on Windows;
+  the viewer's `WinMain` needed `WIN32_EXECUTABLE` (else LNK2019);
+  `test_determinism.c` used `unistd.h`/`getpid()` (→
+  `process.h`/`_getpid`, portable tmp prefix); one compound literal
+  removed; MSVC non-x64 rdtsc fallback added.
+- **SHM read-only attach is now literal:** Win32 `create=0` uses
+  `OpenFileMappingA(FILE_MAP_READ)` (previously `CreateFileMappingA`
+  silently *created* the segment); POSIX readers open `O_RDONLY` +
+  `PROT_READ`. Publishing through a read-only view returns an error
+  instead of faulting. The viewer still renders from the seqlock
+  snapshot stream and never stalls Trunk ticks.
+- **Differential ray fuzz** (`tests/test_ray_fuzz.c`, links engine
+  objects via `NW_API_EMPTY`): production `nw_raycast` vs an
+  independent no-skip/no-broadphase reference DDA over 20,000 rays
+  in a hostile world (absent/fluid-only/sparse/dense/wall/corner
+  chunks, entities straddling chunk and superchunk boundaries,
+  axis-aligned and face-grazing rays, fan mode on/off). Result:
+  **zero hard mismatches** — hit/miss, material, entity id/index and
+  normals exact within a kind; entity Δt = 0; voxel Δt ≤ 1.1e-4;
+  exactly **1 epsilon tie-flip** (voxel face vs entity face 4e-6 m
+  apart) inside the documented jump-epsilon band. `solid_count`
+  brute-force audits pass after direct sculpt, public sculpt/weld
+  tools, hot-state load, and fork sync.
+- **SurpriseMonitor hardening:** warm-up gating pinned by test;
+  **Winsorized** EMA updates (channel errors clamp at 3×RMS, score
+  at mean+2σ — an isolated spike moves thresholds negligibly while
+  a persistent shift still converges); first-sample seed inflation
+  fixed (score re-seeded against just-seeded RMS); **streak-triggered
+  regime re-baseline** after 48 consecutive flagged ticks so a new
+  regime cannot freeze the threshold indefinitely; **burst dedup**
+  folds consecutive same-channel flags into one spanned dreaming
+  event (`count`/`end_tick`). Hash-divergence channel untouched.
+- **Windows bench (CI VM, not target hardware):** occ ~19,549/s
+  single / ~49,308/s batch×12; raycast (64×64) ~773/s / ~1,608/s.
+  **7535HS figures are pending a local run** of
+  `scripts/windows_validation.ps1`, which builds, tests, compares
+  M0HASH, logs `bench_throughput` to `windows_bench_log.txt`, and
+  soaks `nexus_viewer.exe` read-only against
+  `scripts/shm_publisher.py` for 60 s while asserting the Trunk
+  keeps ticking.
 
 ## 4. Determinism contract
 
@@ -333,20 +397,26 @@ the header and covered by tests rather than hidden.
 | physics + occ, batch ×12 | ~37,992 steps/s |
 | physics + 64×64 rays, single | ~1,041 steps/s |
 | physics + 64×64 rays, batch ×12 | ~1,783 steps/s |
+| (Windows CI VM) physics + occ, single/batch×12 | ~19,549 / ~49,308 steps/s |
+| (Windows CI VM) physics + 64×64 rays, single/batch×12 | ~773 / ~1,608 steps/s |
 | CoW fork create+destroy | ~0.8 µs |
 | hot-state (starter world) | 22,016 B, 64 B-aligned (burn timers are sparse) |
 | greedy `.glb` (starter world) | ~13.4 KB (naive meshing ≈ 1.0 MB) |
 
 ## 6. Tests
 
-- **C gate:** `make test` — 108 checks covering the Milestone-0
+- **C gate:** `make test` — 151 checks covering the Milestone-0
   determinism contract (54) through v3.0 systems (signals, doors,
   replay audit, hazard, blast, restitution, ropes, water, wind,
   day/night, terrain, inventory, fire spread/extinguish, rain/snow/
   lightning, creatures, structures), plus SHM round-trip, NaN
   rejection, batch≡single hashes and stress fracture. Growth:
-  54 → 64 → 71 → 75 → 86 → 108 → 119 → **135** (v3.3.1 adds
-  replay-integrity, hot-slab alignment and raycast golden checks).
+  54 → 64 → 71 → 75 → 86 → 108 → 119 → 135 → **151** (v3.3.1 adds
+  replay-integrity, hot-slab alignment, raycast goldens, NRP4 layout
+  audit, RECORD-with-WAL-off pin and public voxel_get; the separate
+  `test_ray_fuzz` binary — 17 checks — differential-tests the raycast
+  against a reference DDA and audits `solid_count` after every
+  mutation class).
 - **Python smoke:** `python3 tests/test_python_smoke.py` — ctypes/NumPy
   zero-copy views, hot-state replay, fork CoW + sync, GoalVM, blueprint
   gate, Netron bridge + CEGIS, GLB header/greedy vertex count, WAL and
