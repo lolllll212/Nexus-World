@@ -286,6 +286,11 @@ NW_API size_t      nexus_world_hot_state_size(const NexusWorld *w);
 NW_API NwStatus    nexus_world_save_hot_state(const NexusWorld *w, void *dst, size_t dst_bytes);
 NW_API NwStatus    nexus_world_load_hot_state(NexusWorld *w, const void *src, size_t src_bytes);
 NW_API uint64_t    nexus_world_state_hash(const NexusWorld *w);
+NW_API int32_t     nexus_world_voxel_get(const NexusWorld *w, int32_t x, int32_t y, int32_t z);
+                   /* material id at a voxel (0 = empty/absent). Public
+                    * read accessor (v3.3.1): the Python bridge binds this
+                    * -- the internal nw_voxel_get is NOT exported from
+                    * the Windows DLL, which broke save_prototype there. */
 
 /* Netron-AGI physics shield: runs `plan` on a private fork, never mutates *w. */
 NW_API NwStatus    nexus_world_verify_blueprint(const NexusWorld *w, const NexusAction *plan,

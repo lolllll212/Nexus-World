@@ -109,6 +109,14 @@ int nw_voxel_get(const NexusWorld *w, int32_t x, int32_t y, int32_t z)
     return c->vox[local16(x) + 16 * local16(z) + 256 * local16(y)];
 }
 
+/* Public voxel read accessor (v3.3.1): exported for bridge/editor
+ * tooling. Additive to the ABI (no layout change). */
+int32_t nexus_world_voxel_get(const NexusWorld *w, int32_t x, int32_t y, int32_t z)
+{
+    if (!w) return 0;
+    return (int32_t)nw_voxel_get(w, x, y, z);
+}
+
 int nw_voxel_set(NexusWorld *w, int32_t x, int32_t y, int32_t z, uint32_t mat)
 {
     NwChunk *c = nw_chunk_find_or_create(w, floordiv16(x), floordiv16(y), floordiv16(z));

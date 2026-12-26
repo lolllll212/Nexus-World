@@ -1369,6 +1369,17 @@ int main(void)
         if (wr) nexus_world_destroy(wr);
     }
 
+    /* public voxel accessor (v3.3.1): exported for bridge tooling;
+     * must agree with the sculpted starter scene + absent regions */
+    CHECK(nexus_world_voxel_get(NULL, 0, 0, 0) == 0 &&
+          nexus_world_voxel_get(w, 100000, 100000, 100000) == 0,
+          "public voxel_get: null world / absent chunk reads empty");
+    {
+        int32_t gm = nexus_world_voxel_get(w, 0, -1, 0);
+        CHECK(gm == NW_MAT_STONE || gm == NW_MAT_WOOD || gm == NW_MAT_EMPTY,
+              "public voxel_get: starter-scene ground cell is sane");
+    }
+
     nexus_world_destroy(w);
     free(hot);
     free(obs);

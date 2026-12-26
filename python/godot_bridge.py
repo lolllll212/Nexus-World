@@ -214,12 +214,15 @@ class Bridge:
             self._export_glb()
 
     def _voxel_get(self, x, y, z):
+        # Public accessor (v3.3.1): the internal nw_voxel_get is not
+        # exported from the Windows DLL (dllexport discipline), which
+        # silently broke save_prototype there.
         lib = ne.lib().lib
         if not self._voxel_bound:
-            lib.nw_voxel_get.restype = ctypes.c_int
-            lib.nw_voxel_get.argtypes = [ctypes.c_void_p] + [ctypes.c_int32] * 3
+            lib.nexus_world_voxel_get.restype = ctypes.c_int32
+            lib.nexus_world_voxel_get.argtypes = [ctypes.c_void_p] + [ctypes.c_int32] * 3
             self._voxel_bound = True
-        return int(lib.nw_voxel_get(self.world.handle, int(x), int(y), int(z)))
+        return int(lib.nexus_world_voxel_get(self.world.handle, int(x), int(y), int(z)))
 
     def _proto_cells(self, name):
         builtins = builtin_prototypes()
