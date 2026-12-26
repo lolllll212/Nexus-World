@@ -173,10 +173,14 @@ class NexusPerfStats(ctypes.Structure):
         ("raycasts", ctypes.c_uint64),
         ("signal_cells", ctypes.c_uint64),
         ("stress_supports", ctypes.c_uint64),
+        ("ray_vox_cycles", ctypes.c_uint64),
+        ("ray_lookup_cycles", ctypes.c_uint64),
+        ("ray_ent_cycles", ctypes.c_uint64),
+        ("ray_pack_cycles", ctypes.c_uint64),
     ]
 
 
-assert ctypes.sizeof(NexusPerfStats) == 56, ctypes.sizeof(NexusPerfStats)
+assert ctypes.sizeof(NexusPerfStats) == 88, ctypes.sizeof(NexusPerfStats)
 assert ctypes.sizeof(NexusObs) == 33560, ctypes.sizeof(NexusObs)
 assert ctypes.sizeof(NexusAction) == 52
 assert ctypes.sizeof(NexusGoalTerm) == 32

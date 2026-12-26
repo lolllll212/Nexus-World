@@ -71,6 +71,7 @@ void nexus_world_destroy(NexusWorld *w)
     free(w->joints);
     free(w->replay);
     free(w->scratch);
+    free(w->sc_tab);
     free(w);
 }
 
@@ -193,6 +194,7 @@ NwStatus nexus_world_create(const NexusWorldConfig *cfg, NexusWorld **out_world)
         nexus_world_destroy(w);
         return NW_ERR_OUT_OF_MEMORY;
     }
+    w->replay_init_hash = nw_hash_world(w); /* replay v2 origin (v3.3.1) */
     *out_world = w;
     return NW_OK;
 }
@@ -291,6 +293,10 @@ NwStatus nexus_world_perf_stats(const NexusWorld *w, NexusPerfStats *out)
     out->raycasts = w->perf_raycasts;
     out->signal_cells = w->perf_signal_cells;
     out->stress_supports = w->perf_stress_supports;
+    out->ray_vox_cycles = w->perf_rc_vox_cycles;
+    out->ray_lookup_cycles = w->perf_rc_lookup_cycles;
+    out->ray_ent_cycles = w->perf_rc_ent_cycles;
+    out->ray_pack_cycles = w->perf_rc_pack_cycles;
     return NW_OK;
 }
 
@@ -330,6 +336,7 @@ NwStatus nexus_world_reset(NexusWorld *w, uint32_t seed, uint32_t obs_flags, Nex
 {
     if (!w) return NW_ERR_INVALID_ARG;
     nw_world_init_scene(w, seed ? seed : 1u);
+    w->replay_init_hash = nw_hash_world(w); /* replay v2 origin (v3.3.1) */
     if (out_obs) {
         uint32_t f = effective_flags(obs_flags);
         nw_fill_obs(w, out_obs, f, 0.0f, 0);
@@ -429,6 +436,7 @@ NwStatus nexus_world_fork(const NexusWorld *trunk, NexusWorld **out_fork)
     f->cfg = src->cfg;
     f->tick = src->tick;
     f->seed = src->seed;
+    f->replay_init_hash = src->replay_init_hash;
     f->rng_state = src->rng_state;
     f->rng_inc = src->rng_inc;
     f->yaw = src->yaw; f->pitch = src->pitch;
@@ -460,6 +468,10 @@ NwStatus nexus_world_fork(const NexusWorld *trunk, NexusWorld **out_fork)
     f->perf_raycasts = src->perf_raycasts;
     f->perf_signal_cells = src->perf_signal_cells;
     f->perf_stress_supports = src->perf_stress_supports;
+    f->perf_rc_vox_cycles = src->perf_rc_vox_cycles;
+    f->perf_rc_lookup_cycles = src->perf_rc_lookup_cycles;
+    f->perf_rc_ent_cycles = src->perf_rc_ent_cycles;
+    f->perf_rc_pack_cycles = src->perf_rc_pack_cycles;
     f->weather = src->weather;
     f->weather_intensity = src->weather_intensity;
     f->lightning = src->lightning;
@@ -523,8 +535,17 @@ NwStatus nexus_world_sync_dirty_chunks(NexusWorld *dst, const NexusWorld *src)
 
 size_t nexus_world_hot_state_size(const NexusWorld *w)
 {
+    /* Snapshot allocations are 64-byte aligned (v3.3.1): the returned
+     * size rounds the packed field stream up to a 64 B boundary so
+     * callers can slab-allocate hot states without a ragged tail.
+     * save_hot_state zeroes the padding; load accepts both the aligned
+     * size and legacy unpadded blobs (the reader stops after the last
+     * serialised field either way). Hashing is field-wise, so padding
+     * bytes never enter the FNV stream. */
+    size_t need;
     if (!w) return 0;
-    return nw_serialize_hot(w, NULL, 0);
+    need = nw_serialize_hot(w, NULL, 0);
+    return (need + 63u) & ~(size_t)63u;
 }
 
 NwStatus nexus_world_save_hot_state(const NexusWorld *w, void *dst, size_t dst_bytes)
@@ -537,6 +558,9 @@ NwStatus nexus_world_save_hot_state(const NexusWorld *w, void *dst, size_t dst_b
         return NW_ERR_INVALID_ARG;
     }
     if (nw_serialize_hot(w, dst, dst_bytes) != need) return NW_ERR_OUT_OF_MEMORY;
+    /* zero the padding tail: identical worlds must serialise to
+     * byte-identical blobs regardless of prior buffer contents */
+    if (dst_bytes > need) memset((uint8_t *)dst + need, 0, dst_bytes - need);
     return NW_OK;
 }
 

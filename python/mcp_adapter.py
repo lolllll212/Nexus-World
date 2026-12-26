@@ -15,6 +15,8 @@ Tools:
     export_glb        -> write a .glb checkpoint of the Trunk
     set_goal          -> push a composable GoalVM curriculum at runtime
     save_wal/load_wal -> persistence
+    surprise_poll     -> drain the prediction-error dreaming queue
+    surprise_stats    -> surprise monitor stats + determinism alerts
 """
 from __future__ import annotations
 
@@ -23,14 +25,16 @@ from typing import Dict, Optional
 
 from netron_bridge import BlueprintGate
 from nexus_env import (
-    NW_OBS_FLAG_OCC_ONLY, TOOL_NONE, NexusWorld, make_action, make_goal,
-    replay_verify,
+    NW_OBS_FLAG_OCC_ONLY, TOOL_NONE, NexusError, NexusWorld, make_action,
+    make_goal, replay_verify,
 )
+from world_model import SurpriseMonitor
 
 TOOLS = [
     "trunk_status", "fork_dream", "verify_blueprint", "step_trunk",
     "export_glb", "set_goal", "save_wal", "load_wal", "audit_replay",
     "set_weather", "gen_terrain", "gen_structures",
+    "surprise_poll", "surprise_stats",
 ]
 
 
@@ -56,6 +60,11 @@ class NexusMcpAdapter:
         self.trunk = trunk or NexusWorld(seed, **world_kw)
         self.trunk.reset(seed)
         self._last_obs = None
+        # Prediction-error surprise monitor (v3.3.1): Nexus's loop feeds
+        # it via observe_surprise(); flagged ticks queue here by score
+        # for dreaming. Hash mismatches go to its alert log instead --
+        # never into the dreaming queue (determinism bugs != surprises).
+        self.surprise = SurpriseMonitor()
 
     # -- dispatch ---------------------------------------------------------
     def call_tool(self, name: str, arguments: Optional[Dict] = None) -> Dict:
@@ -73,6 +82,8 @@ class NexusMcpAdapter:
             "set_weather": self._set_weather,
             "gen_terrain": self._gen_terrain,
             "gen_structures": self._gen_structures,
+            "surprise_poll": self._surprise_poll,
+            "surprise_stats": self._surprise_stats,
         }.get(name)
         if handler is None:
             return {"error": f"unknown tool {name!r}", "tools": TOOLS}
@@ -89,6 +100,8 @@ class NexusMcpAdapter:
             "state_hash": self.trunk.state_hash(),
             "abi_version": 2,
             "hot_state_bytes": len(self.trunk.hot_state()),
+            "surprise_pending": len(self.surprise),
+            "determinism_alerts": len(self.surprise.alerts),
         }
         if obs is not None:
             out["tick"] = int(obs["tick"])
@@ -164,7 +177,21 @@ class NexusMcpAdapter:
         return {"state_hash": self.trunk.state_hash()}
 
     def _audit_replay(self, args: Dict) -> Dict:
-        return replay_verify(args["path"])
+        try:
+            res = replay_verify(args["path"])
+        except NexusError as exc:
+            # Integrity failure (bad magic / init-hash mismatch / IO):
+            # a determinism-class event. Record an alert; never queue
+            # it as a dreaming memory.
+            self.surprise.record_alert(
+                -1, None, None, f"audit_replay integrity: {exc}")
+            return {"matches": False, "integrity_error": str(exc)}
+        if not res["matches"]:
+            # Mid-replay divergence: engine bug class, alert strictly.
+            self.surprise.check_hash(res["expected_hash"],
+                                      res["actual_hash"], -1,
+                                      context="audit_replay")
+        return res
 
     def _set_weather(self, args: Dict) -> Dict:
         self.trunk.set_weather(int(args.get("weather", 0)),
@@ -179,6 +206,27 @@ class NexusMcpAdapter:
     def _gen_structures(self, args: Dict) -> Dict:
         self.trunk.gen_structures(int(args.get("seed", 1)))
         return {"state_hash": self.trunk.state_hash()}
+
+    # -- surprise hook (prediction error -> dreaming queue) ----------------
+    def observe_surprise(self, tick, predicted=None, actual=None, **kw):
+        """Feed one tick of (predicted, actual) physics deltas into the
+        surprise monitor. Called by Nexus's dreaming loop in-process;
+        flagged ticks land in the priority queue for surprise_poll."""
+        return self.surprise.observe(tick, predicted, actual, **kw)
+
+    def _surprise_poll(self, args: Dict) -> Dict:
+        events = self.surprise.drain(args.get("max_items", 16))
+        return {
+            "events": [
+                {"tick": e.tick, "score": e.score,
+                 "threshold": e.threshold, "features": e.features,
+                 "reason": e.reason} for e in events],
+            "stats": self.surprise.stats(),
+        }
+
+    def _surprise_stats(self, args: Dict) -> Dict:
+        return {"stats": self.surprise.stats(),
+                "recent_alerts": self.surprise.alerts[-5:]}
 
     # -- optional real MCP server -------------------------------------------
     def serve(self, host: str = "127.0.0.1", port: int = 8000):  # pragma: no cover
@@ -217,6 +265,15 @@ class NexusMcpAdapter:
         def set_goal(terms: list, max_ticks: int = 0) -> Dict:
             return adapter.call_tool("set_goal",
                                      {"terms": terms, "max_ticks": max_ticks})
+
+        @app.tool()
+        def surprise_poll(max_items: int = 16) -> Dict:
+            return adapter.call_tool("surprise_poll",
+                                     {"max_items": max_items})
+
+        @app.tool()
+        def surprise_stats() -> Dict:
+            return adapter.call_tool("surprise_stats")
 
         app.run(transport="sse")
         return app

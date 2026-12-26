@@ -278,6 +278,8 @@ NW_API NwStatus    nexus_world_fork(const NexusWorld *trunk, NexusWorld **out_fo
  * cumulative energy/signal accounting. Entity state is NOT merged -- use
  * hot-state save/load when you need a full-state transfer. */
 NW_API NwStatus    nexus_world_sync_dirty_chunks(NexusWorld *dst, const NexusWorld *src);
+/* Hot-state size, 64-byte aligned (v3.3.1): save zeroes the padding
+ * tail; load also accepts legacy unpadded blobs. */
 NW_API size_t      nexus_world_hot_state_size(const NexusWorld *w);
 NW_API NwStatus    nexus_world_save_hot_state(const NexusWorld *w, void *dst, size_t dst_bytes);
 NW_API NwStatus    nexus_world_load_hot_state(NexusWorld *w, const void *src, size_t src_bytes);
@@ -317,7 +319,15 @@ typedef struct NexusPerfStats {
     uint64_t raycasts;
     uint64_t signal_cells;
     uint64_t stress_supports;
-} NexusPerfStats; /* 56 B */
+    /* Raycast phase timing (v3.3.1), sampled 1/64 rays, in TSC cycles
+     * on x86_64 (ns elsewhere): voxel DDA total, of which chunk-hash
+     * lookup, entity sweep, and obs packing. Totals are ~1/64 of true
+     * cycle counts; phase shares are unbiased. */
+    uint64_t ray_vox_cycles;
+    uint64_t ray_lookup_cycles;
+    uint64_t ray_ent_cycles;
+    uint64_t ray_pack_cycles;
+} NexusPerfStats; /* 88 B */
 
 NW_API NwStatus    nexus_world_perf_stats(const NexusWorld *w, NexusPerfStats *out);
 
@@ -327,7 +337,12 @@ NW_API NwStatus    nexus_world_load_wal(NexusWorld *w, const char *path);
 NW_API NwStatus    nexus_world_export_replay(const NexusWorld *w, const char *path);
 /* Re-simulate a replay file from its seed and report the resulting hash
  * (*out_actual) vs the hash recorded at export (*out_expected). NW_OK means
- * the file parsed and replayed; equality of the two hashes is the audit. */
+ * the file parsed and replayed; equality of the two hashes is the audit.
+ * v2 headers (magic 'NRP4') also carry the exporter's init_hash: if the
+ * reconstructed post-reset world does not match it, NW_ERR_VERIFY_FAILED
+ * is returned without stepping (seed/config drift is an integrity
+ * failure, distinct from a mid-replay divergence). A hash mismatch after
+ * stepping is a determinism bug -- treat it as such, never as data. */
 NW_API NwStatus    nexus_world_replay_verify(const char *path,
                                              uint64_t *out_actual_hash,
                                              uint64_t *out_expected_hash);

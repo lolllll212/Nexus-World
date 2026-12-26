@@ -139,6 +139,13 @@ int nw_voxel_set(NexusWorld *w, int32_t x, int32_t y, int32_t z, uint32_t mat)
         if ((mat == NW_MAT_WIRE || mat == NW_MAT_SENSOR || mat == NW_MAT_ACTUATOR) &&
             !(oldm == NW_MAT_WIRE || oldm == NW_MAT_SENSOR || oldm == NW_MAT_ACTUATOR))
             c->conductor_count++;
+        { /* raycast level-1 skipping (v3.3.1): doors count as blocking
+           * (their solidity is signal-dependent, decided at hit time) */
+            int ob = (oldm != NW_MAT_EMPTY && oldm != NW_MAT_WATER && oldm != NW_MAT_FIRE);
+            int nb = (mat != NW_MAT_EMPTY && mat != NW_MAT_WATER && mat != NW_MAT_FIRE);
+            if (ob && !nb && c->solid_count) c->solid_count--;
+            else if (nb && !ob) c->solid_count++;
+        }
     }
     c->vox[idx] = (uint8_t)mat;
     c->dirty = 1;

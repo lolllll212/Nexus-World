@@ -147,6 +147,7 @@ static void fill_raycast(NexusWorld *w, NexusObs *obs)
     origin[1] = w->entities[0].pos[1] + 0.65f + fwd[1] * 0.35f;
     origin[2] = w->entities[0].pos[2] + fwd[2] * 0.35f;
     tan_v = tan_h * 0.75f; /* 4:3-ish vertical FOV within 64x64 (square pixels) */
+    nw_raycast_fan_begin(w); /* level-2 superchunk table (v3.3.1) */
     for (py = 0; py < NW_OBS_H; py++) {
         for (px = 0; px < NW_OBS_W; px++) {
             float ndx = (2.0f * ((float)px + 0.5f) / (float)NW_OBS_W - 1.0f) * tan_h;
@@ -155,6 +156,7 @@ static void fill_raycast(NexusWorld *w, NexusObs *obs)
             float t = 0.0f, nrm[3] = {0, 0, 0};
             int32_t mat = 0;
             uint32_t eid = 0, idx;
+            int32_t eidx = -1;
             float len;
             uint32_t scheck;
             dir[0] = fwd[0] + right[0] * ndx + up[0] * ndy;
@@ -164,26 +166,30 @@ static void fill_raycast(NexusWorld *w, NexusObs *obs)
             if (len < 1e-9f) continue;
             dir[0] /= len; dir[1] /= len; dir[2] /= len;
             idx = py * NW_OBS_W + px;
-            if (nw_raycast(w, origin, dir, NW_FAR_DEPTH, &t, &mat, nrm, &eid)) {
+            {
+                int sample_pk = ((idx & 63u) == 0); /* 1/64 sampled timing */
+                int hit = nw_raycast(w, origin, dir, NW_FAR_DEPTH, &t, &mat, nrm, &eid, &eidx);
+                uint64_t pk1 = sample_pk ? nw_now_cycles() : 0;
+                if (hit) {
                 uint32_t stress_q = 0;
                 obs->depth[idx] = t;
                 obs->normal_oct[idx] = encode_oct(nrm);
                 obs->semantic[idx] = (uint8_t)(mat > 255 ? 255 : mat);
-                if (eid != 0) {
-                    int32_t ei = nw_entity_index_by_id(w, eid);
-                    if (ei >= 0) {
-                        float sr = w->entities[ei].stress_ratio;
-                        if (sr > 0.0f) {
-                            stress_q = (uint32_t)(sr * 15.0f);
-                            if (stress_q > 15) stress_q = 15;
-                        }
+                if (eidx >= 0) { /* index carried by the sweep (v3.3.1) */
+                    float sr = w->entities[eidx].stress_ratio;
+                    if (sr > 0.0f) {
+                        stress_q = (uint32_t)(sr * 15.0f);
+                        if (stress_q > 15) stress_q = 15;
                     }
                 }
                 scheck = (uint32_t)nw_mat_affordance((uint32_t)mat);
                 obs->stress_afford[idx] = (uint8_t)((stress_q << 4) | (scheck & 15u));
+                }
+                if (sample_pk) w->perf_rc_pack_cycles += nw_now_cycles() - pk1;
             }
         }
     }
+    nw_raycast_fan_end(w);
 }
 
 void nw_fill_obs(NexusWorld *w, NexusObs *obs, uint32_t obs_flags,

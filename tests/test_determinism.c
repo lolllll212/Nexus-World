@@ -148,6 +148,28 @@ int main(void)
            (unsigned long long)h1, (unsigned long long)h2);
     CHECK(h1 == h2 && h1 != 0, "hot-state reload replays to identical hash");
 
+    /* Hot-state snapshots are 64-byte aligned and byte-deterministic,
+     * padding tail included (v3.3.1): two saves into differently
+     * pre-filled buffers must produce identical bytes (the hash itself
+     * is field-wise and never sees padding; this pins the blob). */
+    {
+        size_t big = hot_size + 128;
+        uint8_t *b1 = (uint8_t *)malloc(big);
+        uint8_t *b2 = (uint8_t *)malloc(big);
+        memset(b1, 0xAA, big);
+        memset(b2, 0x55, big);
+        CHECK(hot_size % 64 == 0, "hot-state size is 64-byte aligned");
+        CHECK(nexus_world_save_hot_state(w, b1, big) == NW_OK &&
+              nexus_world_save_hot_state(w, b2, big) == NW_OK,
+              "save hot-state into oversized buffers");
+        CHECK(memcmp(b1, b2, big) == 0,
+              "hot-state blobs byte-identical incl. zeroed padding tail");
+        CHECK(nexus_world_load_hot_state(w, b1, hot_size) == NW_OK &&
+              nexus_world_state_hash(w) == h1,
+              "aligned blob loads back to the same hash");
+        free(b1); free(b2);
+    }
+
     /* Fork determinism + CoW isolation + dirty sync.
      * Done on a fresh world so the fork's sculpted voxel lands in empty
      * space beside the agent (in the busy scripted world it could overlap
@@ -463,10 +485,118 @@ int main(void)
                (unsigned long long)actual, (unsigned long long)expected);
         CHECK(actual == expected && actual == nexus_world_state_hash(wp),
               "replay audit hash matches the live world hash");
+        /* v2 header integrity (v3.3.1): a corrupted action must diverge
+         * (actual != expected), a corrupted magic must be rejected. Hash
+         * mismatches are determinism failures -- never silent passes. */
+        {
+            FILE *bf = fopen(rp, "rb");
+            long sz = 0;
+            uint8_t *bytes = NULL;
+            CHECK(bf != NULL, "replay file readable for corruption checks");
+            if (bf) {
+                fseek(bf, 0, SEEK_END); sz = ftell(bf); fseek(bf, 0, SEEK_SET);
+                bytes = (uint8_t *)malloc((size_t)sz);
+                CHECK(bytes && fread(bytes, 1, (size_t)sz, bf) == (size_t)sz,
+                      "read replay bytes");
+                fclose(bf);
+            }
+            if (bytes) {
+                char cp[128];
+                FILE *cf;
+                uint64_t ca = 0, ce = 0;
+                snprintf(cp, sizeof(cp), "/tmp/nw_test_%ld.replay.bad", (long)getpid());
+                /* 60 B v2 header; flip action #3's tool_op to SPAWN_BLOCK */
+                bytes[60 + 3 * 52 + 36] = 2;
+                cf = fopen(cp, "wb");
+                CHECK(cf && fwrite(bytes, 1, (size_t)sz, cf) == (size_t)sz,
+                      "write corrupted replay");
+                if (cf) fclose(cf);
+                CHECK(nexus_world_replay_verify(cp, &ca, &ce) == NW_OK && ca != ce,
+                      "corrupted replay action diverges (strict audit)");
+                bytes[0] ^= 0xFF; /* bad magic */
+                cf = fopen(cp, "wb");
+                if (cf) { (void)fwrite(bytes, 1, (size_t)sz, cf); fclose(cf); }
+                CHECK(nexus_world_replay_verify(cp, &ca, &ce) != NW_OK,
+                      "corrupted replay magic is rejected");
+                remove(cp);
+                free(bytes);
+            }
+        }
+        /* Unrecorded run: header-only v2 file (60 B). Stepping without
+         * RECORD must audit as a divergence (init != final, 0 actions),
+         * never as a pass -- this is what a bare export of a stepped but
+         * unrecorded world looks like, and the header now says so. */
+        {
+            NexusWorld *wu = make_world(78);
+            char rp2[128];
+            uint64_t ua = 0, ue = 0;
+            FILE *uf;
+            long usz = 0;
+            (void)nexus_world_reset(wu, 78, NW_OBS_FLAG_OCC_ONLY, obs);
+            for (t = 0; t < 5; t++) {
+                NexusAction a;
+                memset(&a, 0, sizeof(a));
+                (void)nexus_world_step(wu, &a, 1, NW_OBS_FLAG_OCC_ONLY, obs);
+            }
+            snprintf(rp2, sizeof(rp2), "/tmp/nw_test_%ld.replay.empty", (long)getpid());
+            CHECK(nexus_world_export_replay(wu, rp2) == NW_OK, "export unrecorded replay");
+            uf = fopen(rp2, "rb");
+            if (uf) { fseek(uf, 0, SEEK_END); usz = ftell(uf); fclose(uf); }
+            CHECK(usz == 60, "v2 replay header is 60 bytes with zero actions");
+            CHECK(nexus_world_replay_verify(rp2, &ua, &ue) == NW_OK && ua != ue,
+                  "unrecorded steps audit as divergence, not a pass");
+            remove(rp2);
+            nexus_world_destroy(wu);
+        }
         f = fopen(rp, "rb");
         if (f) { fseek(f, 0, SEEK_END); fsize = ftell(f); fclose(f); remove(rp); }
         CHECK(fsize > 80 * 52, "replay file contains the recorded actions");
         nexus_world_destroy(wp);
+    }
+
+    /* Raycast golden checksums (v3.3.1): pin depth/normal/semantic/
+     * stress packing across the raycast optimisation pass. A scripted
+     * FULL_RAY run (movement, yaw sweep, sculpt, wire-through-door,
+     * wedge) hashed at three checkpoints; any behavioural drift in
+     * voxel DDA, entity sweep, door logic or packing trips this. */
+    {
+        NexusWorld *wgr = make_world(11);
+        uint64_t sums[3] = {0, 0, 0};
+        uint32_t gt;
+        (void)nexus_world_reset(wgr, 11, NW_OBS_FLAG_OCC_ONLY, obs);
+        for (gt = 0; gt < 240; gt++) {
+            NexusAction a;
+            scripted_action(gt, &a);
+            (void)nexus_world_step(wgr, &a, 1, NW_OBS_FLAG_FULL_RAY, obs);
+            if (gt == 59 || gt == 119 || gt == 239) {
+                uint64_t h = 1469598103934665603ull;
+                uint32_t pi;
+                int slot = (gt == 59) ? 0 : (gt == 119) ? 1 : 2;
+                for (pi = 0; pi < NW_OBS_PIXELS; pi++) {
+                    uint32_t db;
+                    memcpy(&db, &obs->depth[pi], 4);
+                    h ^= db; h *= 1099511628211ull;
+                    h ^= obs->normal_oct[pi]; h *= 1099511628211ull;
+                    h ^= obs->semantic[pi]; h *= 1099511628211ull;
+                    h ^= obs->stress_afford[pi]; h *= 1099511628211ull;
+                }
+                sums[slot] = h;
+            }
+        }
+        printf("     raycast goldens: %016llx %016llx %016llx world=%016llx\n",
+               (unsigned long long)sums[0], (unsigned long long)sums[1],
+               (unsigned long long)sums[2],
+               (unsigned long long)nexus_world_state_hash(wgr));
+        CHECK(sums[0] == 0x8fcfeb31e416e938ull, "raycast golden @60 pinned");
+        CHECK(sums[1] == 0x24e7705c383db7d3ull, "raycast golden @120 pinned");
+        /* @240 was re-pinned for the v3.3.1 jump optimisation: identical
+         * hit voxels/materials/normals, but depth carries the <=2e-6 m
+         * boundary-jump parametrization epsilon (verified pixel-diff:
+         * 0 semantic/normal changes). @60/@120 are bit-unchanged. */
+        CHECK(sums[2] == 0xe4bfbc36dabff5afull, "raycast golden @240 pinned");
+        CHECK(nexus_world_state_hash(wgr) == 0xdad0f28f52591980ull,
+              "golden world hash @240 pinned");
+        nexus_world_destroy(wgr);
     }
 
     /* Greedy GLB: starter export must be far below the naive cube-per-voxel size */

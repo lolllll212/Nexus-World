@@ -180,8 +180,49 @@ writes stable/moved/unstable verdicts. `apply_prototype` /
 `save_prototype` also return `proto_cells` + `proto_origin` so
 stamped prototypes register as editor objects. The Godot client
 needs Godot 4.x to run (unavailable in the CI sandbox — the bridge
-side is fully tested: 54 Python smoke + 17 bridge checks, C suite
-119/119).
+side is fully tested: 64 Python smoke + 17 bridge checks, C suite
+135/135).
+
+## v3.3.1 — integrity & raycast follow-up
+
+- **Replay v2 is self-contained:** 60 B `NRP4` header — magic, ABI
+  version, seed, tick count, action count, final state hash, **initial**
+  state hash, and a config fingerprint (substeps / max entities / max
+  chunks). `nexus_world_replay_verify` rejects seed/config drift
+  *before* stepping and reports mid-replay divergence distinctly.
+  Legacy v1 (`NRP3`, 52 B) files still replay. (The old 52 B probe
+  was header-only — 0 recorded actions, because the recorder only
+  appends when called and Python defaults `enable_wal=False`; the
+  export was never broken, and the new header proves it.)
+- **Hot-state slab is 64 B aligned** (21,962 → **22,016 B**); the save
+  zeroes the padding tail so snapshots are byte-stable (the state
+  hash itself is field-wise and unaffected).
+- **CMake MSVC:** `/O2 /arch:AVX2 /fp:precise /openmp` — never
+  `/fp:fast` or `/fp:contract`.
+- **Raycast profiled first, then optimised.** Sampled rdtsc phase
+  counters in `NexusPerfStats` (voxel DDA / chunk lookup / entity /
+  packing cycles per ray, 1-in-64 sampling — full-rate timing itself
+  regressed the fan ~2.7×). Optimisations: two-level skipping
+  (level-1: maintained per-chunk `solid_count` jumps empty 16³
+  chunks; level-2: a fan-local table jumps whole empty 64³
+  superchunks), bounding-sphere broadphase before the AVX2 slab test,
+  voxels-first evaluation with tie-to-entity (entity index returned
+  directly — no per-hit id scan). Before → after (2-core sandbox):
+  raycast **409 → 1,041 steps/s single**, **921 → 1,783 batch×12**;
+  est. per-ray cost ~2,563 → ~1,011 cycles (−61%), chunk-cache misses
+  22.4 → 4.8 per ray. One golden observation checksum moved
+  (`8a8156…` → `e4bfbc…`): jump stepping re-derives `t` at the nudged
+  exit face, shifting 613 depth pixels by ≤1.9e-05 m — zero
+  semantic/normal/stress diffs; documented in the test.
+- **Surprise hook (prediction error only):** `SurpriseMonitor`
+  (`world_model.py`) z-scores the physics telemetry error channels
+  (peak stress, CoM margin, enclosure, energy delta, latent norm)
+  against running RMS with an adaptive EMA threshold
+  (mean + k·std), and queues flagged ticks by score for dreaming —
+  exposed as MCP tools `surprise_poll` / `surprise_stats`
+  (`mcp_adapter.py`). State-hash divergence is **never** surprise:
+  it is a determinism bug on a separate strict channel
+  (`check_hash` / `assert_hash_equal`, replay verifier).
 
 ## v3.1 upgrades — optimization & tuning
 
@@ -338,7 +379,7 @@ free for the PyTorch world model / policy.
 ## Tests
 
 ```sh
-make test                          # C: 119 checks (determinism kernel gate)
+make test                          # C: 135 checks (determinism kernel gate)
 ./build/bench_throughput           # budgets above, live
 python3 tests/test_python_smoke.py # ctypes/NumPy, batch, gate, GLB, WAL, MCP
 ```

@@ -424,6 +424,59 @@ def main():
         s = model.surprise(data["feats"][:3], data["actions"][:3], data["targets"][:3])
         check(np.all(np.isfinite(s)), "surprise hook finite")
 
+        # SurpriseMonitor (v3.3.1): adaptive prediction-error ->
+        # dreaming priority queue. Surprise is prediction error ONLY;
+        # a state-hash mismatch is a determinism bug and must never
+        # enter the dreaming queue (separate alert channel).
+        mon = wm.SurpriseMonitor(warmup=40, k=6.0)
+        base_t = np.zeros(16)
+        calm = np.full(16, 0.001); calm[1] = 0.01
+        flagged = None
+        for t in range(60):
+            flagged = mon.observe(t, predicted_telemetry=base_t,
+                                  actual_telemetry=calm)
+        check(flagged is None, "surprise monitor silent on calm stream")
+        spike = calm.copy(); spike[1] = 3.0  # peak stress-ratio blowout
+        ev = mon.observe(999, predicted_telemetry=base_t, actual_telemetry=spike)
+        check(ev is not None and ev.tick == 999, "surprise monitor flags stress spike")
+        check(len(mon) == 1 and mon.alerts == [],
+              "flagged surprise queues, creates no hash alert")
+        big = np.full(16, 50.0)
+        check(mon.observe(1000, predicted_telemetry=big,
+                          actual_telemetry=big.copy()) is None,
+              "explained spike (pred==actual) is not surprising")
+        polled = mon.drain()
+        check(len(polled) == 1 and polled[0].tick == 999 and len(mon) == 0,
+              "surprise drain returns the flagged tick")
+        check(mon.check_hash(123, 123, 5) is True, "hash equal passes check")
+        check(mon.check_hash(123, 124, 6) is False and len(mon.alerts) == 1,
+              "hash mismatch -> determinism alert, not a surprise")
+        raised = False
+        try:
+            wm.assert_hash_equal(1, 2, 7, "smoke")
+        except AssertionError:
+            raised = True
+        check(raised, "assert_hash_equal raises on mismatch (strict)")
+        mon2 = wm.SurpriseMonitor(warmup=10)
+        f0 = data["feats"][0]; a0 = data["actions"][0]
+        p0 = model.predict(f0, a0)
+        for t in range(20):
+            mon2.observe_from_predictor(model, f0, a0, p0, t)
+        wild = p0.copy(); wild[7] += 5.0  # target[7] = telemetry[1] peak stress
+        check(mon2.observe_from_predictor(model, f0, a0, wild, 555) is not None,
+              "predictor-path surprise flags wild stress delta")
+        mon3 = wm.SurpriseMonitor(warmup=5, queue_max=8)
+        for t in range(30):
+            mon3.observe(t, predicted_telemetry=base_t, actual_telemetry=calm)
+        for mag in [3.0, 2.0, 4.0, 2.5, 3.5, 2.2, 2.8, 3.2, 2.1, 2.9, 3.1, 2.4]:
+            sp = calm.copy(); sp[1] = mag
+            mon3.observe(100 + int(mag * 10), predicted_telemetry=base_t,
+                         actual_telemetry=sp)
+        check(len(mon3) == 8, "surprise queue is bounded (evicts lowest)")
+        top = mon3.drain(1)
+        check(top and abs(top[0].features["peak_stress"] - 4.0) < 1e-9,
+              "surprise drain prioritises largest spike")
+
     # MCP adapter
     from mcp_adapter import NexusMcpAdapter
     with NexusWorld(seed=3) as w:
@@ -437,6 +490,26 @@ def main():
         wth = ad.call_tool("set_weather", {"weather": ne.WEATHER_RAIN, "intensity": 0.5})
         gen = ad.call_tool("gen_terrain", {"seed": 5, "max_height": 2})
         check(wth["ok"] and gen["ok"], "mcp set_weather + gen_terrain dispatch")
+        # surprise hook via adapter (v3.3.1): feed calm ticks through
+        # the in-process observe path, then a stress spike; poll the
+        # dreaming queue over the MCP-style dispatch.
+        sstats = ad.call_tool("surprise_stats")
+        check(sstats["ok"] and "queued" in sstats["result"]["stats"],
+              "mcp surprise_stats")
+        for t in range(220):
+            ad.observe_surprise(t, predicted_telemetry=np.zeros(16),
+                                actual_telemetry=np.full(16, 0.001))
+        sp2 = np.full(16, 0.001); sp2[1] = 2.5
+        ad.observe_surprise(777, predicted_telemetry=np.zeros(16),
+                            actual_telemetry=sp2)
+        poll = ad.call_tool("surprise_poll", {"max_items": 4})
+        check(poll["ok"] and len(poll["result"]["events"]) == 1
+              and poll["result"]["events"][0]["tick"] == 777,
+              "mcp surprise_poll drains dreaming queue")
+        st2 = ad.call_tool("trunk_status")
+        check(st2["result"]["surprise_pending"] == 0
+              and st2["result"]["determinism_alerts"] == 0,
+              "mcp status reports surprise queue + alert counts")
 
     print()
     if FAILS:

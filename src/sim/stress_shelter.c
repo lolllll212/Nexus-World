@@ -255,7 +255,7 @@ float nw_compute_enclosure(NexusWorld *w)
     origin[2] = w->entities[0].pos[2];
     for (i = 0; i < 14; i++) {
         float t = 0; int32_t mat = 0; float nrm[3]; uint32_t eid = 0;
-        if (nw_raycast(w, origin, dirs[i], 4.0f, &t, &mat, nrm, &eid)) blocked += 1.0f;
+        if (nw_raycast(w, origin, dirs[i], 4.0f, &t, &mat, nrm, &eid, NULL)) blocked += 1.0f;
     }
     w->enclosure_score = blocked / 14.0f;
     return w->enclosure_score;

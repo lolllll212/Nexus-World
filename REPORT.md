@@ -209,7 +209,7 @@ All hashed, serialised and fork-copied. **86 C checks.**
   The Godot client itself requires Godot 4.x to run (not available in
   the CI sandbox — bridge side is fully tested here).
 
-### v3.3 — Godot AI virtual lab (6-phase upgrade, current HEAD)
+### v3.3 — Godot AI virtual lab (6-phase upgrade)
 - **Lit stage (Phase 1):** Forward+ `SubViewportContainer`,
   procedural sky, soft-shadow directional light, infinite-grid
   shader floor (`shaders/infinite_grid.gdshader`, material
@@ -249,6 +249,59 @@ All hashed, serialised and fork-copied. **86 C checks.**
   GDScript was written + reviewed blind, with null-guards on all
   untrusted dictionary paths.
 
+### v3.3.1 — Integrity & raycast follow-up (current HEAD)
+
+- **Replay v2 self-contained header** (`NRP4`, 60 B): magic, ABI
+  version, seed, tick count, action count, final hash, **initial**
+  state hash (`init_hash`), config fingerprint (substeps/max
+  entities/max chunks). The verifier rejects seed/config drift
+  **before** stepping (untrustworthy file, not a divergence) and
+  reports mid-replay divergence distinctly. v1 (`NRP3`, 52 B) files
+  remain readable. The historical "52 B replay" mystery is explained:
+  header-only, 0 recorded actions — the recorder appends only when
+  called (Python `enable_wal=False` default); export was never broken.
+- **Hot-state slab 64 B aligned:** `nexus_world_hot_state_size`
+  rounds to cache-line alignment (21,962 → **22,016 B**); save zeroes
+  the padding tail. The FNV-1a state hash stays field-wise (padding
+  never hashed), so determinism semantics are unchanged.
+- **CMake MSVC branch:** `/O2 /arch:AVX2 /fp:precise /W4 /openmp`
+  (never `/fp:fast` / `/fp:contract`) — FP semantics identical to the
+  GCC/Clang `-ffp-contract=off` build.
+- **Raycast: profile first, then two-level skipping.** Sampled
+  rdtsc phase counters (`NexusPerfStats.ray_*_cycles`, 1-in-64 rays;
+  full-rate rdtsc regressed the fan 409 → 153 steps/s, hence
+  sampling). Before: ~2,563 cy/ray — voxel DDA 93% (lookup 43.7% of
+  it), chunk-cache misses **22.4/ray**, entity sweep 4.7%, packing
+  2.1%. Optimisations: maintained per-chunk `solid_count` →
+  level-1 empty-chunk jumps; fan-local superchunk table → level-2
+  whole-64³ jumps; bounding-sphere broadphase before the AVX2 packet
+  slab test; voxels-first with `limit = tv` + tie-to-entity; entity
+  index returned directly (per-hit linear id scan deleted). After:
+  **1,041 steps/s single (+154%)**, **1,783 batch×12 (+94%)**; ~1,011
+  cy/ray (−61%); misses **4.8/ray**; lookup 30.2% of voxel phase,
+  entity 15.2% of named phases, pack 6.9%. Occupancy fan unchanged
+  (20,344/s single). Golden checksums @60/@120 bit-unchanged; @240
+  re-pinned (`8a8156d691b2a9bd` → `e4bfbc36dabff5af`) after a Python
+  pixel probe proved the jump stepping shifts only depth by
+  ≤1.9e-05 m (613 pixels, 0 semantic/normal/stress diffs) — the
+  jump re-derives `t` at the nudged exit face instead of accumulating
+  DDA steps.
+- **Surprise hook (prediction error only):** `SurpriseMonitor`
+  (`python/world_model.py`) — per-channel running-RMS z-scores over
+  the telemetry error vector (peak stress, CoM margin, enclosure,
+  energy delta, latent norm), weighted-RMS combined score, adaptive
+  threshold (EMA mean + k·std), flagged samples excluded from the
+  EMA (no detector poisoning), bounded dreaming priority queue
+  (evict-lowest). Wired into `mcp_adapter.py` as MCP tools
+  `surprise_poll` / `surprise_stats` + in-process `observe_surprise`.
+  **State-hash divergence is never fed to this channel:** it is a
+  determinism bug, routed to a separate alert log with strict
+  assert/dump semantics (`check_hash` strict mode,
+  `assert_hash_equal`, replay verifier). Also fixed a latent
+  `NumpyLatentPredictor.predict` single-sample crash on this path.
+- **Verification:** C **135/135**, Python smoke **64** checks,
+  bridge 17 — all green.
+
 ## 4. Determinism contract
 
 Hashed (FNV-1a 64) and serialised in hot-state/WAL: tick, RNG state,
@@ -276,12 +329,12 @@ the header and covered by tests rather than hidden.
 
 | Metric | Measured |
 |---|---|
-| physics + occ, single | ~22,568 steps/s |
-| physics + occ, batch ×12 | ~41,029 steps/s |
-| physics + 64×64 rays, single | ~489 steps/s |
-| physics + 64×64 rays, batch ×12 | ~1,083 steps/s |
+| physics + occ, single | ~20,344 steps/s |
+| physics + occ, batch ×12 | ~37,992 steps/s |
+| physics + 64×64 rays, single | ~1,041 steps/s |
+| physics + 64×64 rays, batch ×12 | ~1,783 steps/s |
 | CoW fork create+destroy | ~0.8 µs |
-| hot-state (starter world) | 21,962 B (burn timers are sparse) |
+| hot-state (starter world) | 22,016 B, 64 B-aligned (burn timers are sparse) |
 | greedy `.glb` (starter world) | ~13.4 KB (naive meshing ≈ 1.0 MB) |
 
 ## 6. Tests
@@ -292,8 +345,8 @@ the header and covered by tests rather than hidden.
   day/night, terrain, inventory, fire spread/extinguish, rain/snow/
   lightning, creatures, structures), plus SHM round-trip, NaN
   rejection, batch≡single hashes and stress fracture. Growth:
-  54 → 64 → 71 → 75 → 86 → 108 → **119** (v3.1 adds gravity,
-  substeps and perf-counter checks).
+  54 → 64 → 71 → 75 → 86 → 108 → 119 → **135** (v3.3.1 adds
+  replay-integrity, hot-slab alignment and raycast golden checks).
 - **Python smoke:** `python3 tests/test_python_smoke.py` — ctypes/NumPy
   zero-copy views, hot-state replay, fork CoW + sync, GoalVM, blueprint
   gate, Netron bridge + CEGIS, GLB header/greedy vertex count, WAL and

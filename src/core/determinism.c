@@ -169,7 +169,8 @@ uint64_t nw_hash_world(const NexusWorld *w)
 /* ------------------------------------------------------- serialisation */
 #define NW_HOT_MAGIC 0x324F484Eu /* 'NHO2' */
 #define NW_WAL_MAGIC 0x4C41574Eu /* 'NWAL' */
-#define NW_RPL_MAGIC 0x3350524Eu /* 'NRP3' */
+#define NW_RPL_MAGIC 0x3350524Eu /* 'NRP3' (v1 header: no init_hash) */
+#define NW_RPL_MAGIC_V2 0x3450524Eu /* 'NRP4' (v2 header: + init_hash) */
 
 typedef struct { uint8_t *dst; size_t cap; size_t len; int err; } Writer;
 static void wr_bytes(Writer *w, const void *p, size_t n)
@@ -373,7 +374,7 @@ NwStatus nw_deserialize_hot(NexusWorld *w, const void *src, size_t len)
         {
             uint32_t vi;
             c->water_count = 0; c->conductor_count = 0;
-            c->fire_count = 0; c->snow_count = 0;
+            c->fire_count = 0; c->snow_count = 0; c->solid_count = 0;
             for (vi = 0; vi < NW_CHUNK_VOXELS; vi++) {
                 uint8_t m = c->vox[vi];
                 if (m == NW_MAT_WATER) c->water_count++;
@@ -381,6 +382,8 @@ NwStatus nw_deserialize_hot(NexusWorld *w, const void *src, size_t len)
                 else if (m == NW_MAT_SNOW) c->snow_count++;
                 else if (m == NW_MAT_WIRE || m == NW_MAT_SENSOR || m == NW_MAT_ACTUATOR)
                     c->conductor_count++;
+                if (m != NW_MAT_EMPTY && m != NW_MAT_WATER && m != NW_MAT_FIRE)
+                    c->solid_count++;
             }
         }
         { /* sparse burn timers (v3.0) */
@@ -499,7 +502,11 @@ NwStatus nexus_world_replay_verify(const char *path,
     *out_actual_hash = 0; *out_expected_hash = 0;
     f = fopen(path, "rb");
     if (!f) return NW_ERR_IO;
-    if (fread(&magic, 4, 1, f) != 1 || magic != NW_RPL_MAGIC) { fclose(f); return NW_ERR_INVALID_ARG; }
+    int v2 = 0;
+    uint64_t init_hash = 0;
+    if (fread(&magic, 4, 1, f) != 1) { fclose(f); return NW_ERR_INVALID_ARG; }
+    if (magic == NW_RPL_MAGIC_V2) v2 = 1;
+    else if (magic != NW_RPL_MAGIC) { fclose(f); return NW_ERR_INVALID_ARG; }
     if (fread(&abi, 4, 1, f) != 1 || abi != NEXUS_WORLD_ABI_VERSION) { fclose(f); return NW_ERR_VERSION_MISMATCH; }
     {
         uint32_t substeps = 0, maxent = 0, maxch = 0;
@@ -508,6 +515,7 @@ NwStatus nexus_world_replay_verify(const char *path,
             count > (1ull << 22)) {
             fclose(f); return NW_ERR_INVALID_ARG;
         }
+        if (v2 && fread(&init_hash, 8, 1, f) != 1) { fclose(f); return NW_ERR_INVALID_ARG; }
         /* config fingerprint written by current exporters; tolerate its
          * absence only if the file then fails the action read below */
         if (fread(&substeps, 4, 1, f) == 1 && fread(&maxent, 4, 1, f) == 1 &&
@@ -536,6 +544,16 @@ NwStatus nexus_world_replay_verify(const char *path,
     /* create() already built the starter scene for cfg.seed; reset for clarity */
     st = nexus_world_reset(w, (uint32_t)seed ? (uint32_t)seed : 1u,
                            NW_OBS_FLAG_OCC_ONLY, NULL);
+    if (st == NW_OK && v2 && nw_hash_world(w) != init_hash) {
+        /* The world reconstructed from the header seed does not match the
+         * exporter's origin state: seed/config drift or a damaged header.
+         * That is an integrity failure, not a replay divergence -- report
+         * it strictly instead of stepping a known-wrong world. */
+        *out_actual_hash = nw_hash_world(w);
+        nexus_world_destroy(w);
+        free(acts);
+        return NW_ERR_VERIFY_FAILED;
+    }
     if (st == NW_OK) {
         for (i = 0; i < count; i++) {
             st = nexus_world_step(w, &acts[i], 1, NW_OBS_FLAG_OCC_ONLY, NULL);
@@ -551,7 +569,7 @@ NwStatus nexus_world_replay_verify(const char *path,
 NwStatus nexus_world_export_replay(const NexusWorld *w, const char *path)
 {
     FILE *f;
-    uint32_t magic = NW_RPL_MAGIC, abi = NEXUS_WORLD_ABI_VERSION;
+    uint32_t magic = NW_RPL_MAGIC_V2, abi = NEXUS_WORLD_ABI_VERSION;
     uint64_t seed, tick, hash, rl;
     if (!w || !path) return NW_ERR_INVALID_ARG;
     f = fopen(path, "wb");
@@ -563,6 +581,9 @@ NwStatus nexus_world_export_replay(const NexusWorld *w, const char *path)
     fwrite(&tick, 8, 1, f);
     fwrite(&rl, 8, 1, f);
     fwrite(&hash, 8, 1, f);
+    /* v2: origin-state hash so audits can detect seed/config drift
+     * before stepping a single action (v3.3.1) */
+    fwrite(&w->replay_init_hash, 8, 1, f);
     /* sim-config fingerprint so audits re-simulate under identical rules */
     fwrite(&w->cfg.substeps, 4, 1, f);
     fwrite(&w->cfg.max_entities, 4, 1, f);

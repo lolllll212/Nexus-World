@@ -6,6 +6,27 @@
 #include <stdlib.h>
 #include <string.h>
 #include <math.h>
+#if defined(_MSC_VER) && defined(_M_X64)
+#include <intrin.h>
+#elif !defined(__x86_64__)
+#include <time.h>
+#endif
+
+/* Cheap cycle counter for the raycast timing breakdown (v3.3.1).
+ * Units: TSC cycles on x86_64, nanoseconds elsewhere -- use the
+ * counters for relative shares, not absolute cross-platform math. */
+static inline uint64_t nw_now_cycles(void)
+{
+#if !defined(_MSC_VER) && (defined(__x86_64__) || defined(_M_X64))
+    return (uint64_t)__builtin_ia32_rdtsc();
+#elif defined(_MSC_VER) && defined(_M_X64)
+    return (uint64_t)__rdtsc();
+#else
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec;
+#endif
+}
 
 #define NW_ENTITY_AGENT   0u
 #define NW_ENTITY_BLOCK   1u
@@ -66,11 +87,22 @@ typedef struct NwChunk {
     uint8_t  sig;                        /* sticky injector level of this chunk */
     uint8_t  dirty;                      /* modified since last sync */
     int32_t  refcount;                   /* worlds sharing this page */
+    uint32_t solid_count;                /* ray-blocking voxels (v3.3.1):
+                                          * all but EMPTY/WATER/FIRE (doors
+                                          * counted: signal-dependent) */
     uint32_t water_count;                /* maintained by voxel_set (v2.3 perf) */
     uint32_t conductor_count;            /* wire+sensor+actuator cells */
     uint32_t fire_count;                 /* burning cells (v3.0) */
     uint32_t snow_count;                 /* settled/falling snow cells (v3.0) */
 } NwChunk;
+
+/* Superchunk occupancy entry (v3.3.1 raycast level-2 skipping):
+     * one per 4x4x4-chunk block (64^3 voxels) holding >=1 solid chunk.
+     * refs==0 marks an empty hash slot. */
+typedef struct {
+    int32_t  c[3];   /* superchunk coords (chunk coord >> 2) */
+    uint32_t refs;   /* solid chunks inside; 0 = empty slot */
+} NwScEntry;
 
 struct NexusWorld {
     NexusWorldConfig cfg;
@@ -100,6 +132,8 @@ struct NexusWorld {
     NexusAction *replay;
     size_t       replay_len;
     size_t       replay_cap;
+    uint64_t     replay_init_hash; /* state hash at last create/reset;
+                                      replay v2 header origin (v3.3.1) */
 
     NwJoint *joints;
     uint32_t joint_count;
@@ -113,6 +147,11 @@ struct NexusWorld {
     /* one-entry chunk page cache (v3.1 perf), invalidated whenever the
      * page table changes (rebuild_slots / clear / sync replacement) */
     NwChunk *chunk_cache;
+    /* superchunk table for raycast fan skipping (v3.3.1), rebuilt by
+     * nw_raycast_fan_begin at every obs fan; sc_active gates its use */
+    NwScEntry *sc_tab;
+    uint32_t   sc_cap;
+    uint32_t   sc_active;
     int32_t  chunk_cache_c[3];
     uint32_t chunk_cache_valid;
     uint32_t chunk_cache_present;
@@ -123,6 +162,15 @@ struct NexusWorld {
     uint64_t perf_raycasts;
     uint64_t perf_signal_cells;
     uint64_t perf_stress_supports;
+    /* raycast phase cycles (v3.3.1; lookup is a subset of vox).
+     * Sampled: only every 64th ray is timed (DDA cache misses are far
+     * too frequent for full-rate rdtsc pairs), so cycle totals are
+     * ~1/64 of true totals -- phase *shares* are unbiased. */
+    uint32_t rc_sampling;
+    uint64_t perf_rc_vox_cycles;
+    uint64_t perf_rc_lookup_cycles;
+    uint64_t perf_rc_ent_cycles;
+    uint64_t perf_rc_pack_cycles;
 
     /* cached telemetry (refreshed every tick) */
     float    peak_stress_ratio;
@@ -219,7 +267,13 @@ void  nw_goal_reset_baseline(NexusWorld *w);
 /* --- raycast_avx2.c --- */
 int nw_raycast(NexusWorld *w, const float origin[3], const float dir[3],
                float max_dist, float *out_t, int32_t *out_mat,
-               float out_normal[3], uint32_t *out_entity_id);
+               float out_normal[3], uint32_t *out_entity_id,
+               int32_t *out_entity_index);
+/* Two-level fan skipping (v3.3.1): build the superchunk table before a
+ * ray fan (fill_raycast) and release it after. Single rays outside a
+ * fan still get level-1 (empty-chunk) skipping. */
+void nw_raycast_fan_begin(NexusWorld *w);
+void nw_raycast_fan_end(NexusWorld *w);
 
 /* --- local_occ.c --- */
 void nw_fill_obs(NexusWorld *w, NexusObs *obs, uint32_t obs_flags,
