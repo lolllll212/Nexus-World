@@ -59,6 +59,9 @@ target_include_directories(nexus_world PUBLIC include)
 if(NEXUS_VIEWER)
   if(WIN32)
     add_executable(nexus_viewer viewer/win32_gl_viewer.c)
+    # WinMain entry point: without the Windows subsystem the MSVC
+    # linker fails with LNK2019 (unresolved `main`).
+    set_target_properties(nexus_viewer PROPERTIES WIN32_EXECUTABLE TRUE)
     target_link_libraries(nexus_viewer PRIVATE nexus_world opengl32 user32 gdi32)
   else()
     message(WARNING "NEXUS_VIEWER is Windows-only; skipping viewer target")

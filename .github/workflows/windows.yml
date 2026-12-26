@@ -23,7 +23,14 @@ jobs:
         run: cmake -S . -B build -DNEXUS_VIEWER=ON -DNEXUS_BUILD_TESTS=ON
 
       - name: Build (Release)
-        run: cmake --build build --config Release --parallel
+        shell: pwsh
+        run: |
+          cmake --build build --config Release --parallel 2>&1 | Tee-Object -FilePath build.log
+          $code = $LASTEXITCODE
+          Select-String -Path build.log -Pattern 'error [A-Z]+\d+' | ForEach-Object {
+            Write-Host "::error::build.log:$($_.LineNumber)::$($_.Line.Trim())"
+          }
+          if ($code -ne 0) { exit $code }
 
       - name: C tests (determinism gate + ray fuzz)
         run: ctest --test-dir build -C Release --output-on-failure

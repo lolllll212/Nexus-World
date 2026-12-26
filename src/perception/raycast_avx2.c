@@ -135,8 +135,10 @@ static uint32_t sc_hash(const int32_t k[3])
 static int sc_contains(const NexusWorld *w, int32_t sx, int32_t sy, int32_t sz)
 {
     uint32_t h;
+    int32_t key[3];
     if (!w->sc_active || !w->sc_tab || w->sc_cap == 0) return 1;
-    h = sc_hash((const int32_t[]){sx, sy, sz}) & (w->sc_cap - 1u);
+    key[0] = sx; key[1] = sy; key[2] = sz;
+    h = sc_hash(key) & (w->sc_cap - 1u);
     while (w->sc_tab[h].refs) {
         if (w->sc_tab[h].c[0] == sx && w->sc_tab[h].c[1] == sy &&
             w->sc_tab[h].c[2] == sz)
