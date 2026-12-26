@@ -9,7 +9,15 @@
 #include <stdlib.h>
 #include <string.h>
 #include <math.h>
+#ifdef _WIN32
+#include <process.h> /* _getpid: MSVC has no unistd.h */
+#define NW_TEST_PID() ((long)_getpid())
+#define NW_TEST_TMP ""
+#else
 #include <unistd.h>
+#define NW_TEST_PID() ((long)getpid())
+#define NW_TEST_TMP "/tmp/"
+#endif
 
 static int g_fail = 0, g_pass = 0;
 #define CHECK(cond, msg) do { \
@@ -146,6 +154,11 @@ int main(void)
     h2 = nexus_world_state_hash(w);
     printf("     hot=%zuB hash=%016llx replay=%016llx\n", hot_size,
            (unsigned long long)h1, (unsigned long long)h2);
+    /* stable cross-platform comparison pin for the Windows CI job:
+     * this exact M0 scenario hash on Linux/glibc (seed 42, scripted
+     * 1500 ticks). CI greps M0HASH= and compares; a mismatch there
+     * means libm/FP divergence to investigate, not a test failure. */
+    printf("M0HASH=%016llx\n", (unsigned long long)h1);
     CHECK(h1 == h2 && h1 != 0, "hot-state reload replays to identical hash");
 
     /* Hot-state snapshots are 64-byte aligned and byte-deterministic,
@@ -299,7 +312,7 @@ int main(void)
     /* WAL round-trip + replay + GLB */
     {
         char path[128];
-        snprintf(path, sizeof(path), "/tmp/nw_test_%ld.wal", (long)getpid());
+        snprintf(path, sizeof(path), NW_TEST_TMP "nw_test_%ld.wal", NW_TEST_PID());
         CHECK(nexus_world_save_wal(w, path) == NW_OK, "save WAL");
         {
             NexusWorld *w3 = make_world(999);
@@ -312,8 +325,8 @@ int main(void)
             char rp[128], gl[128];
             FILE *f;
             unsigned char magic[4];
-            snprintf(rp, sizeof(rp), "/tmp/nw_test_%ld.replay", (long)getpid());
-            snprintf(gl, sizeof(gl), "/tmp/nw_test_%ld.glb", (long)getpid());
+            snprintf(rp, sizeof(rp), NW_TEST_TMP "nw_test_%ld.replay", NW_TEST_PID());
+            snprintf(gl, sizeof(gl), NW_TEST_TMP "nw_test_%ld.glb", NW_TEST_PID());
             CHECK(nexus_world_export_replay(w, rp) == NW_OK, "export replay");
             CHECK(nexus_world_export_glb(w, gl) == NW_OK, "export glb");
             f = fopen(gl, "rb");
@@ -372,7 +385,7 @@ int main(void)
         char name[64];
         NexusShm *shm;
         NexusShmSnapshot snap, back;
-        snprintf(name, sizeof(name), "/nexus_world_test_%ld", (long)getpid());
+        snprintf(name, sizeof(name), "/nexus_world_test_%ld", NW_TEST_PID());
         shm = nexus_shm_open(name, 1);
         CHECK(shm != NULL, "shm create");
         if (shm) {
@@ -478,7 +491,7 @@ int main(void)
             (void)nexus_world_step(wp, &a, 1,
                                    NW_OBS_FLAG_OCC_ONLY | NW_OBS_FLAG_RECORD, obs);
         }
-        snprintf(rp, sizeof(rp), "/tmp/nw_test_%ld.replay", (long)getpid());
+        snprintf(rp, sizeof(rp), NW_TEST_TMP "nw_test_%ld.replay", NW_TEST_PID());
         CHECK(nexus_world_export_replay(wp, rp) == NW_OK, "export replay for audit");
         CHECK(nexus_world_replay_verify(rp, &actual, &expected) == NW_OK, "replay audit runs");
         printf("     replay audit actual=%016llx expected=%016llx\n",
@@ -504,7 +517,7 @@ int main(void)
                 char cp[128];
                 FILE *cf;
                 uint64_t ca = 0, ce = 0;
-                snprintf(cp, sizeof(cp), "/tmp/nw_test_%ld.replay.bad", (long)getpid());
+                snprintf(cp, sizeof(cp), NW_TEST_TMP "nw_test_%ld.replay.bad", NW_TEST_PID());
                 /* 60 B v2 header; flip action #3's tool_op to SPAWN_BLOCK */
                 bytes[60 + 3 * 52 + 36] = 2;
                 cf = fopen(cp, "wb");
@@ -538,7 +551,7 @@ int main(void)
                 memset(&a, 0, sizeof(a));
                 (void)nexus_world_step(wu, &a, 1, NW_OBS_FLAG_OCC_ONLY, obs);
             }
-            snprintf(rp2, sizeof(rp2), "/tmp/nw_test_%ld.replay.empty", (long)getpid());
+            snprintf(rp2, sizeof(rp2), NW_TEST_TMP "nw_test_%ld.replay.empty", NW_TEST_PID());
             CHECK(nexus_world_export_replay(wu, rp2) == NW_OK, "export unrecorded replay");
             uf = fopen(rp2, "rb");
             if (uf) { fseek(uf, 0, SEEK_END); usz = ftell(uf); fclose(uf); }
@@ -604,7 +617,7 @@ int main(void)
         char gl[128];
         FILE *f;
         long sz = 0;
-        snprintf(gl, sizeof(gl), "/tmp/nw_test_%ld.glb", (long)getpid());
+        snprintf(gl, sizeof(gl), NW_TEST_TMP "nw_test_%ld.glb", NW_TEST_PID());
         (void)nexus_world_reset(w, 42, NW_OBS_FLAG_OCC_ONLY, obs);
         CHECK(nexus_world_export_glb(w, gl) == NW_OK, "export greedy glb");
         f = fopen(gl, "rb");
@@ -1266,6 +1279,94 @@ int main(void)
         CHECK(obs->telemetry[6] >= 1.0f, "overstressed wood tower fractures (collapse emerges)");
         CHECK(cracks, "peak stress ratio exceeded 1 during tower collapse");
         nexus_world_destroy(w4);
+    }
+
+    /* ---- Windows hardening (v3.3.1): NRP4 on-disk layout audit ----
+     * Offsets are compile-time pinned in determinism.c (packed mirror
+     * struct + static asserts); here we verify them against a real
+     * exported file byte-for-byte and print the layout for the log. */
+    {
+        NexusWorld *wr = make_world(777);
+        NexusWorld *wchk;
+        char rp[128];
+        char mag[5];
+        FILE *f = NULL;
+        unsigned char hdr[60];
+        uint64_t init_from_file = 0, count_from_file = 0, seed_from_file = 0;
+        uint32_t abi_from_file = 0, maxent_from_file = 0;
+        long fsize = -1;
+        memset(hdr, 0, sizeof(hdr));
+        snprintf(rp, sizeof(rp), NW_TEST_TMP "nw_test_%ld.replay.hdr", NW_TEST_PID());
+        CHECK(wr != NULL &&
+              nexus_world_reset(wr, 777, NW_OBS_FLAG_OCC_ONLY, NULL) == NW_OK &&
+              nexus_world_export_replay(wr, rp) == NW_OK,
+              "export replay for NRP4 header audit");
+        f = fopen(rp, "rb");
+        CHECK(f != NULL, "NRP4 audit file opens");
+        if (f) {
+            CHECK(fread(hdr, 1, 60, f) == 60, "NRP4 header is 60 bytes");
+            memcpy(mag, hdr, 4); mag[4] = '\0';
+            memcpy(&abi_from_file, hdr + 4, 4);
+            memcpy(&seed_from_file, hdr + 8, 8);
+            memcpy(&count_from_file, hdr + 24, 8);
+            memcpy(&init_from_file, hdr + 40, 8);
+            memcpy(&maxent_from_file, hdr + 52, 4);
+            fseek(f, 0, SEEK_END);
+            fsize = ftell(f);
+            fclose(f);
+            printf("     NRP4 hdr: magic@0=%.4s abi@4=%u seed@8=%llu count@24=%llu init@40=%016llx maxent@52=%u (tick@16 final@32 cfg@48/56)\n",
+                   mag, abi_from_file, (unsigned long long)seed_from_file,
+                   (unsigned long long)count_from_file,
+                   (unsigned long long)init_from_file, maxent_from_file);
+            CHECK(memcmp(hdr, "NRP4", 4) == 0, "NRP4 magic at offset 0");
+            CHECK(abi_from_file == NEXUS_WORLD_ABI_VERSION, "abi_version at offset 4");
+            CHECK(seed_from_file == 777, "seed at offset 8");
+            CHECK(count_from_file == 0, "action_count at offset 24 (fresh reset)");
+            CHECK(maxent_from_file == 256, "cfg.max_entities at offset 52");
+            CHECK(fsize == 60, "zero-action replay file is exactly the 60 B header");
+            remove(rp);
+        }
+        wchk = make_world(777);
+        CHECK(wchk != NULL &&
+              nexus_world_reset(wchk, 777, NW_OBS_FLAG_OCC_ONLY, NULL) == NW_OK &&
+              nexus_world_state_hash(wchk) == init_from_file,
+              "init_hash@40 equals fresh reset(seed) state hash");
+        if (wchk) nexus_world_destroy(wchk);
+        if (wr) nexus_world_destroy(wr);
+    }
+
+    /* NW_OBS_FLAG_RECORD must record even when enable_wal=0: the flag
+     * is OR-ed with the WAL gate at the record site (world.c). Pinned
+     * here because Python defaults enable_wal=False -- auditable
+     * replays must still be producible via the per-tick flag. */
+    {
+        NexusWorld *wr = make_world(1234); /* make_world leaves enable_wal=0 */
+        char rp[128];
+        uint64_t act_hash = 0, exp_hash = 0, want = 0;
+        uint32_t t;
+        NexusAction a;
+        FILE *f = NULL;
+        long fsize = -1;
+        memset(&a, 0, sizeof(a));
+        a.move[0] = 0.4f; a.move[1] = 0.1f; a.agent_id = 0;
+        snprintf(rp, sizeof(rp), NW_TEST_TMP "nw_test_%ld.replay.rec", NW_TEST_PID());
+        CHECK(wr != NULL &&
+              nexus_world_reset(wr, 1234, NW_OBS_FLAG_OCC_ONLY, NULL) == NW_OK,
+              "create wal-off world for RECORD audit");
+        for (t = 0; t < 25; t++)
+            nexus_world_step(wr, &a, 1, NW_OBS_FLAG_RECORD, NULL);
+        if (wr) want = nexus_world_state_hash(wr);
+        CHECK(wr != NULL && nexus_world_export_replay(wr, rp) == NW_OK,
+              "export RECORD-only replay (enable_wal=0)");
+        f = fopen(rp, "rb");
+        if (f) { fseek(f, 0, SEEK_END); fsize = ftell(f); fclose(f); }
+        CHECK(fsize == 60 + 25 * (long)sizeof(NexusAction),
+              "RECORD flag appended 25 actions with enable_wal=0 (60+25*52 B)");
+        CHECK(nexus_world_replay_verify(rp, &act_hash, &exp_hash) == NW_OK &&
+              act_hash == want && want != 0,
+              "RECORD-only replay verifies to identical hash");
+        remove(rp);
+        if (wr) nexus_world_destroy(wr);
     }
 
     nexus_world_destroy(w);

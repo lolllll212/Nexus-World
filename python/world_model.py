@@ -176,8 +176,10 @@ class SurpriseEvent:
     tick: int
     score: float
     threshold: float
-    features: Dict[str, float]  # raw |error| per channel this tick
+    features: Dict[str, float]  # worst |error| per channel over the burst
     reason: str                 # dominant contributing channel
+    count: int = 1              # ticks folded into this event (burst dedup)
+    end_tick: int = -1          # last tick of the burst (== tick if count 1)
 
 
 def _pair_features(pred, act, kind: str, latent_err: float) -> Dict[str, float]:
@@ -201,11 +203,25 @@ class SurpriseMonitor:
     Hashes are never an input: prediction == actual is never surprising
     whatever the state hash did, and a hash mismatch is routed to the
     determinism alert log (check_hash), never to this queue.
+
+    Hardening (v3.3.1):
+    * Warm-up: nothing flags until samples > warmup (stats seeding).
+    * Winsorized EMA updates: every sample updates the running stats,
+      but channel errors clamp at winsor_k * RMS (default 3x -- an
+      isolated spike moves a channel RMS by <10%, while a persistent
+      shift still converges in tens of ticks) and the score at
+      mean + 2*std (far below the k*std flag threshold).
+    * Regime re-baseline: regime_patience consecutive flagged ticks
+      hard-reset the stats from the raw stream, so a genuinely new
+      regime can never freeze the threshold indefinitely.
+    * Burst dedup: consecutive flagged ticks on the same dominant
+      channel fold into ONE queued event (count/end_tick span it).
     """
 
     def __init__(self, warmup: int = 200, k: float = 6.0,
                  alpha: float = 0.02, queue_max: int = 1024,
-                 weights: Optional[Dict[str, float]] = None):
+                 weights: Optional[Dict[str, float]] = None,
+                 regime_patience: int = 48, winsor_k: float = 3.0):
         self.warmup = int(warmup)
         self.k = float(k)
         self.alpha = float(alpha)
@@ -219,8 +235,14 @@ class SurpriseMonitor:
         self._f_sq: Dict[str, float] = {}
         self._s_mean = 0.0
         self._s_sq = 0.0
+        self.regime_patience = int(regime_patience)
+        self.winsor_k = float(winsor_k)
         self._queue: list = []          # min-heap by (score, seq)
         self._seq = 0
+        self._streak = 0                # consecutive flagged ticks
+        self._regime_resets = 0
+        self._merged = 0                # ticks folded by burst dedup
+        self._last_event: Optional[SurpriseEvent] = None
         self.alerts: list = []          # determinism alerts (hash class)
 
     # -- scoring ---------------------------------------------------------
@@ -266,40 +288,93 @@ class SurpriseMonitor:
                 "(predicted_telemetry, actual_telemetry)")
         thr = self._threshold()
         event = None
-        if self._samples > self.warmup and sc > thr:
+        # Warm-up gating: stats must see `warmup` samples before any
+        # tick can flag, so early transients never queue as memories.
+        flagged = self._samples > self.warmup and sc > thr
+        if flagged:
             reason = "score"
             if zs:
-                reason = max(zs, key=lambda n: self.weights.get(n, 0.0) * zs[n] ** 2)
-                reason = f"{reason} z={zs[reason]:.1f}"
-            event = SurpriseEvent(tick=int(tick), score=sc, threshold=thr,
-                                  features=dict(feats), reason=reason)
+                dominant = max(zs, key=lambda n: self.weights.get(n, 0.0) * zs[n] ** 2)
+                reason = f"{dominant} z={zs[dominant]:.1f}"
             self._flagged += 1
-            self._seq += 1
-            heapq.heappush(self._queue, (sc, self._seq, event))
-            while len(self._queue) > self.queue_max:
-                heapq.heappop(self._queue)  # evict lowest priority
-        # Update running stats AFTER the flag decision -- and only for
-        # unflagged samples: letting flagged outliers into the EMA would
-        # inflate the threshold and mask the next anomaly (classic
-        # detector poisoning). Gradual regime drift still adapts via
-        # the unflagged stream.
-        a = self.alpha
-        if event is not None:
-            self._samples += 1
-            return event
-        if self._samples == 0:
-            for n in _SURPRISE_FEATURES:
-                self._f_mean[n] = feats.get(n, 0.0)
-                self._f_sq[n] = feats.get(n, 0.0) ** 2
-            self._s_mean, self._s_sq = sc, sc * sc
+            self._streak += 1
+            event = self._enqueue_or_merge(int(tick), sc, thr, feats, reason)
         else:
+            self._streak = 0
+        # Stats update AFTER the flag decision. Winsorized (below) so
+        # flagged outliers cannot poison the EMA, yet every sample
+        # still moves it -- a permanent regime shift converges, and
+        # the streak reset guarantees it in bounded ticks.
+        if flagged and self._streak >= self.regime_patience:
             for n in _SURPRISE_FEATURES:
-                e = feats.get(n, 0.0)
+                e = float(feats.get(n, 0.0))
+                self._f_mean[n] = e
+                self._f_sq[n] = e * e
+            self._s_mean, self._s_sq = sc, sc * sc
+            self._regime_resets += 1
+            self._streak = 0
+        elif not self._f_mean:
+            for n in _SURPRISE_FEATURES:
+                e = float(feats.get(n, 0.0))
+                self._f_mean[n] = e
+                self._f_sq[n] = e * e
+            # Seed the score stats with the score recomputed against
+            # the just-seeded RMS (z ~ 1/channel), NOT the raw first
+            # score -- with empty RMS every active channel reads
+            # z=10, inflating the seed threshold ~10x for the whole
+            # warm-up transient.
+            s0 = self._score(feats)[0]
+            self._s_mean, self._s_sq = s0, s0 * s0
+        else:
+            a = self.alpha
+            # Clamp well below the flag threshold (mean + k*std):
+            # clamping AT the threshold would feed back through the
+            # k*std term and inflate it spike-over-spike.
+            std_now = math.sqrt(max(self._s_sq - self._s_mean * self._s_mean, 0.0))
+            sc_w = min(sc, self._s_mean + 2.0 * std_now
+                       + 0.1 * abs(self._s_mean) + 0.5)
+            for n in _SURPRISE_FEATURES:
+                e = float(feats.get(n, 0.0))
+                rms = math.sqrt(self._f_sq.get(n, 0.0))
+                cap = (self.winsor_k * rms
+                       + 2.0 * abs(self._f_mean.get(n, 0.0)) + 1e-12)
+                if e > cap:
+                    e = cap
                 self._f_mean[n] += a * (e - self._f_mean[n])
                 self._f_sq[n] += a * (e * e - self._f_sq[n])
-            self._s_mean += a * (sc - self._s_mean)
-            self._s_sq += a * (sc * sc - self._s_sq)
+            self._s_mean += a * (sc_w - self._s_mean)
+            self._s_sq += a * (sc_w * sc_w - self._s_sq)
         self._samples += 1
+        return event
+
+    def _enqueue_or_merge(self, tick, sc, thr, feats, reason) -> SurpriseEvent:
+        """Queue a flagged tick, folding bursty consecutive ticks on
+        the same dominant channel into the previous event."""
+        channel = reason.split(" z=")[0]
+        last = self._last_event
+        if (last is not None and last.end_tick == tick - 1
+                and last.reason.split(" z=")[0] == channel
+                and any(ev is last for (_s, _q, ev) in self._queue)):
+            last.count += 1
+            last.end_tick = tick
+            if sc > last.score:
+                last.score = sc
+            for kk, vv in feats.items():
+                if float(vv) > last.features.get(kk, 0.0):
+                    last.features[kk] = float(vv)
+            self._merged += 1
+            # heap keys embed the (possibly raised) score: rebuild
+            self._queue = [(ev.score, sq, ev) for (_s, sq, ev) in self._queue]
+            heapq.heapify(self._queue)
+            return last
+        event = SurpriseEvent(tick=tick, score=sc, threshold=thr,
+                              features=dict(feats), reason=reason,
+                              count=1, end_tick=tick)
+        self._seq += 1
+        heapq.heappush(self._queue, (sc, self._seq, event))
+        while len(self._queue) > self.queue_max:
+            heapq.heappop(self._queue)  # evict lowest priority
+        self._last_event = event
         return event
 
     def observe_from_predictor(self, predictor, feats, action,
@@ -338,6 +413,9 @@ class SurpriseMonitor:
             "queued": len(self._queue),
             "score_mean": self._s_mean,
             "score_threshold": self._threshold(),
+            "flag_streak": self._streak,
+            "regime_resets": self._regime_resets,
+            "merged_ticks": self._merged,
             "determinism_alerts": len(self.alerts),
         }
 

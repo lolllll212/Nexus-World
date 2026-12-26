@@ -19,6 +19,7 @@ struct NexusShm {
     void *view;
     NexusShmSnapshot *snap;
     int created;
+    int writable;
 };
 static void normalize_name(const char *in, char *out, size_t cap)
 {
@@ -35,8 +36,14 @@ NexusShm *nexus_shm_open(const char *name, int create)
     HANDLE h;
     void *view;
     normalize_name(name, buf, sizeof(buf));
-    h = CreateFileMappingA(INVALID_HANDLE_VALUE, NULL, PAGE_READWRITE,
-                           0, (DWORD)sizeof(NexusShmSnapshot), buf);
+    if (create) {
+        h = CreateFileMappingA(INVALID_HANDLE_VALUE, NULL, PAGE_READWRITE,
+                               0, (DWORD)sizeof(NexusShmSnapshot), buf);
+    } else {
+        /* True read-only attach: never create the segment as a side
+         * effect (the viewer falls back to create=1 interactively). */
+        h = OpenFileMappingA(FILE_MAP_READ, FALSE, buf);
+    }
     if (!h) return NULL;
     view = MapViewOfFile(h, access, 0, 0, sizeof(NexusShmSnapshot));
     if (!view) { CloseHandle(h); return NULL; }
@@ -44,6 +51,7 @@ NexusShm *nexus_shm_open(const char *name, int create)
     if (!s) { UnmapViewOfFile(view); CloseHandle(h); return NULL; }
     s->mapping = h; s->view = view; s->snap = (NexusShmSnapshot *)view;
     s->created = create ? 1 : 0;
+    s->writable = create ? 1 : 0;
     if (create) {
         NexusShmSnapshot *sn = s->snap;
         if (sn->magic != NEXUS_SHM_MAGIC || sn->version != NEXUS_SHM_VERSION) {
@@ -73,6 +81,7 @@ struct NexusShm {
     NexusShmSnapshot *snap;
     char name[128];
     int created;
+    int writable;
 };
 static void normalize_name(const char *in, char *out, size_t cap)
 {
@@ -94,7 +103,7 @@ NexusShm *nexus_shm_open(const char *name, int create)
     void *view;
     NexusShm *s;
     normalize_name(name, buf, sizeof(buf));
-    fd = shm_open(buf, create ? (O_CREAT | O_RDWR) : O_RDWR, 0600);
+    fd = shm_open(buf, create ? (O_CREAT | O_RDWR) : O_RDONLY, 0600);
     if (fd < 0) return NULL;
     if (create) {
         struct stat st;
@@ -102,7 +111,8 @@ NexusShm *nexus_shm_open(const char *name, int create)
             if (ftruncate(fd, (off_t)sizeof(NexusShmSnapshot)) != 0) { close(fd); return NULL; }
         }
     }
-    view = mmap(NULL, sizeof(NexusShmSnapshot), PROT_READ | PROT_WRITE,
+    view = mmap(NULL, sizeof(NexusShmSnapshot),
+                create ? (PROT_READ | PROT_WRITE) : PROT_READ,
                 MAP_SHARED, fd, 0);
     close(fd);
     if (view == MAP_FAILED) return NULL;
@@ -111,6 +121,7 @@ NexusShm *nexus_shm_open(const char *name, int create)
     s->view = view;
     s->snap = (NexusShmSnapshot *)view;
     s->created = create ? 1 : 0;
+    s->writable = create ? 1 : 0;
     {
         size_t nl = strlen(buf);
         if (nl >= sizeof(s->name)) nl = sizeof(s->name) - 1;
@@ -141,6 +152,7 @@ int nexus_shm_publish(NexusShm *s, const NexusShmSnapshot *snap)
 {
     uint64_t seq;
     if (!s || !s->snap || !snap) return -1;
+    if (!s->writable) return -1; /* read-only attach must never publish */
     seq = s->snap->seq;
     s->snap->seq = seq + 1; /* odd: write in progress */
 #if defined(_MSC_VER)

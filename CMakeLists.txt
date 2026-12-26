@@ -75,6 +75,22 @@ if(NEXUS_BUILD_TESTS)
   add_test(NAME determinism COMMAND test_determinism)
   add_executable(bench_throughput tests/bench_throughput.c)
   target_link_libraries(bench_throughput PRIVATE nexus_world)
+  # Differential ray fuzz + solid_count audit: compiles the engine
+  # sources directly into the test (internal entry points reachable on
+  # every platform); NW_API_EMPTY strips dllspec decorations.
+  add_executable(test_ray_fuzz tests/test_ray_fuzz.c ${NW_SOURCES})
+  target_compile_definitions(test_ray_fuzz PRIVATE NW_API_EMPTY=1)
+  target_include_directories(test_ray_fuzz PRIVATE include)
+  if(MSVC)
+    target_compile_options(test_ray_fuzz PRIVATE /O2 /arch:AVX2 /fp:precise /W4 /openmp)
+  else()
+    target_compile_options(test_ray_fuzz PRIVATE -O3 -fno-fast-math -ffp-contract=off -Wall -Wextra)
+    if(CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64|AMD64")
+      target_compile_options(test_ray_fuzz PRIVATE -mavx2 -mfma)
+    endif()
+    target_link_libraries(test_ray_fuzz PRIVATE m rt)
+  endif()
+  add_test(NAME ray_fuzz COMMAND test_ray_fuzz)
 endif()
 
 install(TARGETS nexus_world DESTINATION lib)

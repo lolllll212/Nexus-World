@@ -172,6 +172,49 @@ uint64_t nw_hash_world(const NexusWorld *w)
 #define NW_RPL_MAGIC 0x3350524Eu /* 'NRP3' (v1 header: no init_hash) */
 #define NW_RPL_MAGIC_V2 0x3450524Eu /* 'NRP4' (v2 header: + init_hash) */
 
+/* Replay v2 header layout (on-disk; the exporter writes field-wise in
+ * exactly this order, all little-endian on supported targets):
+ *   offset 0  magic        u32
+ *           4  abi_version  u32
+ *           8  seed         u64
+ *          16  tick_count   u64
+ *          24  action_count u64
+ *          32  final_hash   u64
+ *          40  init_hash    u64
+ *          48  substeps     u32
+ *          52  max_entities u32
+ *          56  max_chunks   u32        -> 60 bytes, actions follow.
+ * The packed mirror struct exists ONLY to pin these offsets at compile
+ * time; if a future edit adds a field, the assert fails here instead
+ * of silently corrupting every replay file. */
+#if defined(__STDC_VERSION__) && (__STDC_VERSION__ >= 201112L)
+#define NW_STATIC_ASSERT(cond, msg) _Static_assert(cond, msg)
+#else
+#define NW_STATIC_ASSERT(cond, msg) typedef char nw_sa_##msg[(cond) ? 1 : -1]
+#endif
+#if defined(_MSC_VER)
+#pragma pack(push, 1)
+typedef struct {
+    uint32_t magic; uint32_t abi_version;
+    uint64_t seed; uint64_t tick_count; uint64_t action_count;
+    uint64_t final_hash; uint64_t init_hash;
+    uint32_t substeps; uint32_t max_entities; uint32_t max_chunks;
+} NwReplayHeaderV2;
+#pragma pack(pop)
+#else
+typedef struct __attribute__((packed)) {
+    uint32_t magic; uint32_t abi_version;
+    uint64_t seed; uint64_t tick_count; uint64_t action_count;
+    uint64_t final_hash; uint64_t init_hash;
+    uint32_t substeps; uint32_t max_entities; uint32_t max_chunks;
+} NwReplayHeaderV2;
+#endif
+NW_STATIC_ASSERT(sizeof(NwReplayHeaderV2) == 60, nw_replay_header_v2_is_60b);
+NW_STATIC_ASSERT(offsetof(NwReplayHeaderV2, seed) == 8, nw_replay_seed_off8);
+NW_STATIC_ASSERT(offsetof(NwReplayHeaderV2, action_count) == 24, nw_replay_count_off24);
+NW_STATIC_ASSERT(offsetof(NwReplayHeaderV2, init_hash) == 40, nw_replay_init_off40);
+NW_STATIC_ASSERT(offsetof(NwReplayHeaderV2, max_chunks) == 56, nw_replay_maxch_off56);
+
 typedef struct { uint8_t *dst; size_t cap; size_t len; int err; } Writer;
 static void wr_bytes(Writer *w, const void *p, size_t n)
 {

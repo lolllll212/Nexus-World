@@ -1,0 +1,59 @@
+# Windows validation for nexus_world (v3.3.1 hardening pass).
+# Builds with MSVC (/O2 /arch:AVX2 /fp:precise /openmp via CMake),
+# runs the C determinism gate + differential ray fuzz, the Python
+# smoke + Godot bridge suites, benchmarks, and a viewer smoke check.
+# The 7535HS figures come from scripts/windows_validation.ps1 run
+# locally -- CI runners are shared Azure VMs, useful for correctness
+# (incl. the cross-platform M0 hash comparison below), not for
+# quoting target-hardware throughput.
+name: windows-validation
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  msvc:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Configure (MSVC, viewer ON, tests ON)
+        run: cmake -S . -B build -DNEXUS_VIEWER=ON -DNEXUS_BUILD_TESTS=ON
+
+      - name: Build (Release)
+        run: cmake --build build --config Release --parallel
+
+      - name: C tests (determinism gate + ray fuzz)
+        run: ctest --test-dir build -C Release --output-on-failure
+
+      - name: M0 hash cross-platform comparison
+        shell: pwsh
+        run: |
+          $out = & .\build\Release\test_determinism.exe 2>&1 | Out-String
+          $m = [regex]::Match($out, 'M0HASH=([0-9a-f]{16})')
+          if (-not $m.Success) { Write-Host "::error::M0HASH line not found in test output"; exit 1 }
+          $pin = '7b3face2afbd32e1'  # Linux/glibc pin: seed 42, scripted 1500 ticks
+          if ($m.Groups[1].Value -eq $pin) {
+            Write-Host "::notice::M0HASH $($m.Groups[1].Value) MATCHES the Linux pin $pin"
+          } else {
+            Write-Host "::warning::M0HASH $($m.Groups[1].Value) DIFFERS from Linux pin $pin -- investigate libm/FP divergence (test above still gates internal consistency)"
+          }
+
+      - name: Python (smoke + bridge suites)
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install Python deps
+        run: python -m pip install --upgrade pip numpy gymnasium
+      - name: Python smoke suite
+        run: python tests/test_python_smoke.py
+      - name: Godot bridge suite
+        run: python tests/test_godot_bridge.py
+
+      - name: Benchmark (CI VM figures)
+        run: .\build\Release\bench_throughput.exe
+
+      - name: Viewer snapshot-only smoke
+        run: .\build\Release\nexus_viewer.exe --snapshot-only

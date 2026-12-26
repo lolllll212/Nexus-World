@@ -40,13 +40,19 @@ else
   LIBFLAGS := -shared -DNEXUS_WORLD_BUILD_DLL
 endif
 
-all: $(LIB) build/test_determinism build/bench_throughput build/nexus_cli
+all: $(LIB) build/test_determinism build/test_ray_fuzz build/bench_throughput build/nexus_cli
 
 $(LIB): $(OBJ) | build
 	$(CC) $(CFLAGS) $(LIBFLAGS) -o $@ $(OBJ) $(LDFLAGS)
 
 build/test_determinism: tests/test_determinism.c $(LIB) | build
 	$(CC) $(CFLAGS) -Iinclude -o $@ $< -Lbuild -lnexus_world $(LDFLAGS) -Wl,-rpath,'$$ORIGIN'
+
+# differential ray fuzz + solid_count audit: links engine OBJECTS
+# directly (internal entry points) with NW_API_EMPTY so the same
+# objects serve both the shared library and this in-process test.
+build/test_ray_fuzz: tests/test_ray_fuzz.c $(OBJ) | build
+	$(CC) $(CFLAGS) -Iinclude -DNW_API_EMPTY=1 -o $@ $< $(OBJ) $(LDFLAGS)
 
 build/bench_throughput: tests/bench_throughput.c $(LIB) | build
 	$(CC) $(CFLAGS) -Iinclude -o $@ $< -Lbuild -lnexus_world $(LDFLAGS) -Wl,-rpath,'$$ORIGIN'
@@ -61,10 +67,11 @@ build:
 	mkdir -p build
 
 clean:
-	rm -f $(OBJ) $(LIB) build/test_determinism build/bench_throughput build/nexus_cli
+	rm -f $(OBJ) $(LIB) build/test_determinism build/test_ray_fuzz build/bench_throughput build/nexus_cli
 
 test: all
 	./build/test_determinism
+	./build/test_ray_fuzz
 
 bench: build/bench_throughput $(LIB)
 	./build/bench_throughput

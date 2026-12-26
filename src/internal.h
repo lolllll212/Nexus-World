@@ -21,6 +21,11 @@ static inline uint64_t nw_now_cycles(void)
     return (uint64_t)__builtin_ia32_rdtsc();
 #elif defined(_MSC_VER) && defined(_M_X64)
     return (uint64_t)__rdtsc();
+#elif defined(_MSC_VER)
+    /* 32-bit MSVC: no __rdtsc/clock_gettime path (shipped Windows
+     * builds are x64). Sampled counters stay 0 -- phase shares only,
+     * never simulation semantics. */
+    return 0;
 #else
     struct timespec ts;
     clock_gettime(CLOCK_MONOTONIC, &ts);

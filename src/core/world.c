@@ -403,7 +403,8 @@ NwStatus nexus_world_step_batch(NexusWorld * const *worlds, uint32_t count,
                                 const NexusAction *actions, uint32_t frame_skip,
                                 uint32_t obs_flags, NexusObs *out_obs_array)
 {
-    uint32_t i;
+    int32_t i; /* signed: MSVC /openmp implements OpenMP 2.0, which
+                * requires a signed integer iteration variable */
     if (!worlds || count == 0) return NW_ERR_INVALID_ARG;
     /* actions may be NULL (= all idle) and out_obs_array may be NULL.
      * Per-world failures are reported via nexus_world_last_error() on the
@@ -412,7 +413,7 @@ NwStatus nexus_world_step_batch(NexusWorld * const *worlds, uint32_t count,
 #ifdef _OPENMP
     #pragma omp parallel for schedule(dynamic, 1)
 #endif
-    for (i = 0; i < count; i++) {
+    for (i = 0; i < (int32_t)count; i++) {
         NexusWorld *w = worlds[i];
         const NexusAction *a = actions ? &actions[i] : NULL;
         NexusObs *o = out_obs_array ? &out_obs_array[i] : NULL;

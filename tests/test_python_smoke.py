@@ -473,9 +473,68 @@ def main():
             mon3.observe(100 + int(mag * 10), predicted_telemetry=base_t,
                          actual_telemetry=sp)
         check(len(mon3) == 8, "surprise queue is bounded (evicts lowest)")
-        top = mon3.drain(1)
-        check(top and abs(top[0].features["peak_stress"] - 4.0) < 1e-9,
-              "surprise drain prioritises largest spike")
+        drained = mon3.drain()
+        check(len(drained) == 8 and
+              all(drained[i].score >= drained[i + 1].score
+                  for i in range(len(drained) - 1)),
+              "surprise drain returns events in descending score order")
+        check(any(abs(e.features["peak_stress"] - 4.0) < 1e-9 for e in drained),
+              "largest spike retained in the bounded queue")
+        # warm-up gating: a spike inside warmup never queues
+        spk5 = calm.copy(); spk5[1] = 5.0
+        monw = wm.SurpriseMonitor(warmup=30)
+        gate_ok = True
+        for t in range(31):  # samples must EXCEED warmup before flagging
+            evw = monw.observe(t, predicted_telemetry=base_t,
+                               actual_telemetry=(spk5 if t == 5 else calm))
+            if t == 5 and evw is not None:
+                gate_ok = False
+        check(gate_ok and len(monw) == 0, "warm-up spike never queues")
+        check(monw.observe(100, predicted_telemetry=base_t,
+                           actual_telemetry=spk5) is not None,
+              "same spike flags after warm-up")
+        # one spike cannot poison the threshold (winsorized update)
+        mont = wm.SurpriseMonitor(warmup=10)
+        for t in range(30):
+            mont.observe(t, predicted_telemetry=base_t, actual_telemetry=calm)
+        thr0 = mont.stats()["score_threshold"]
+        mont.observe(500, predicted_telemetry=base_t, actual_telemetry=spk5)
+        thr1 = mont.stats()["score_threshold"]
+        check(thr1 < thr0 * 2.0 + 1.0, "single spike cannot poison threshold (winsorized)")
+        # burst dedup: consecutive same-channel flags fold into one event
+        monb = wm.SurpriseMonitor(warmup=10)
+        for t in range(25):
+            monb.observe(t, predicted_telemetry=base_t, actual_telemetry=calm)
+        for t in range(100, 105):
+            monb.observe(t, predicted_telemetry=base_t, actual_telemetry=spk5)
+        one = monb.drain()
+        check(len(one) == 1 and one[0].count == 5 and one[0].end_tick == 104
+              and one[0].tick == 100,
+              "bursty consecutive flags dedup to one spanned event")
+        # regime shift: flags initially, then re-baselines (no freeze)
+        monr = wm.SurpriseMonitor(warmup=10)
+        for t in range(40):
+            monr.observe(t, predicted_telemetry=base_t, actual_telemetry=calm)
+        regime = calm.copy(); regime[1] = 0.5  # permanent 50x peak-stress error
+        flags = 0; last_flag = -1
+        for t in range(100, 400):
+            if monr.observe(t, predicted_telemetry=base_t,
+                            actual_telemetry=regime) is not None:
+                flags += 1; last_flag = t
+        check(0 < flags < 200, "regime shift flags initially, then stops")
+        check(last_flag < 200, "EMA threshold does not freeze in new regime")
+        # streak-triggered hard re-baseline path (short patience):
+        monr2 = wm.SurpriseMonitor(warmup=10, regime_patience=8)
+        for t in range(40):
+            monr2.observe(t, predicted_telemetry=base_t, actual_telemetry=calm)
+        flags2 = 0; last2 = -1
+        for t in range(100, 220):
+            if monr2.observe(t, predicted_telemetry=base_t,
+                             actual_telemetry=regime) is not None:
+                flags2 += 1; last2 = t
+        check(monr2.stats()["regime_resets"] >= 1, "regime re-baseline fired")
+        check(0 < flags2 < 120 and last2 < 180,
+              "hard re-baseline stops flagging in the new regime")
 
     # MCP adapter
     from mcp_adapter import NexusMcpAdapter

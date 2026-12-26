@@ -20,7 +20,9 @@
 extern "C" {
 #endif
 
-#if defined(_WIN32) && defined(NEXUS_WORLD_BUILD_DLL)
+#if defined(NW_API_EMPTY)
+#  define NW_SHM_API
+#elif defined(_WIN32) && defined(NEXUS_WORLD_BUILD_DLL)
 #  define NW_SHM_API __declspec(dllexport)
 #elif defined(_WIN32)
 #  define NW_SHM_API __declspec(dllimport)
